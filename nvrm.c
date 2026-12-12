@@ -78,9 +78,14 @@ typedef struct { u32 deviceId, hClientShare, hTargetClient, hTargetDevice, flags
 typedef struct { u32 subDeviceId; } NV2080_ALLOC;
 typedef struct { u64 offset, limit; u32 hVASpace; } NV_MEMORY_VIRTUAL_ALLOC;
 typedef struct { u32 index, flags; u64 vaSize, vaStartInternal, vaLimitInternal; u32 bigPageSize; u64 vaBase; u32 pasid; } NV_VASPACE_ALLOC;
-typedef struct { u32 hObjectError, hObjectEccError, hVASpace, engineType; u8 bIsCallingContextVgpuPlugin; } NV_CHANNEL_GROUP_ALLOC;
-typedef struct { u32 hVASpace, flags, subctxId; } NV_CTXSHARE_ALLOC;
+/* (RM copies its own sizeof of an alloc's parameters, whatever size is passed: these are as large as the largest of the
+   drivers nvrm knows, zeroed - 615 added reserved, internalFlags to the group's, 620 reserved2 to it and reserved to the
+   context share's; an older RM reads its own prefix) */
+typedef struct { u32 hObjectError, hObjectEccError, hVASpace, engineType; u8 bIsCallingContextVgpuPlugin; u32 reserved, reserved2, internalFlags; } NV_CHANNEL_GROUP_ALLOC;
+typedef struct { u32 hVASpace, flags, subctxId, reserved; } NV_CTXSHARE_ALLOC;
 typedef struct { u64 base, size; u32 addressSpace, cacheAttrib; } NV_MEMORY_DESC;
+/* the channel's parameters as 580-595 have them; 610 on: hHandleVASpace after hVASpace, the rest 8 bytes on
+   (chan_new writes the newer layout from this one) */
 typedef struct {
     u32 hObjectError, hObjectBuffer;
     u64 gpFifoOffset;
@@ -257,7 +262,13 @@ static struct {
     int refs, fd_ctl, fd_uvm, fd_uvm2;
     unsigned root;
     char drv[64];
+    int major, minor; /* the kernel driver's version (drv: "595.99.02") */
 } client;
+/* the kernel drivers whose RM / UVM interface nvrm knows (open-gpu-kernel-modules 580.65.06 .. 621.73.04, compared
+   field by field with 595.99.02): what differs is keyed on the major version - the channel's parameters (610 on), UVM_FREE
+   (580: base, length), GR_GET_SM_TO_GPC_TPC_MAPPINGS (610 on: 512 SMs), GPU_GET_NAME_STRING (580, 590: a unicode
+   union). Another version: nvrm_ident fails, saying so, and mcuda takes libcuda (NVRM_ANY_DRIVER=1: try it anyway) */
+enum { NVRM_DRV_MIN = 580, NVRM_DRV_MAX = 621 };
 static int lmem_grow(struct nvrm_dev *d, u64 slm);
 struct nvrm_graph *nvrm_graph_pause(struct nvrm_dev *d);
 void nvrm_graph_resume(struct nvrm_dev *d, struct nvrm_graph *g);
@@ -608,13 +619,15 @@ int nvrm_free(struct nvrm_dev *d, nvrm_u64 va)
     int i;
     for (i = nallocs - 1; i >= 0 && !(allocs[i].d == d && allocs[i].va == va); i--)
         ;
-    struct { u64 base; u32 rmStatus; } f;
+    u64 f[3]; /* UVM_FREE: {base, rmStatus}; 580: {base, length (the range's own), rmStatus} */
     NVOS00 o;
     if (i < 0 || allocs[i].va != va)
         return fail("free of 0x%llx: not an allocation", va);
-    memset(&f, 0, sizeof f);
-    f.base = va;
-    ioctl(d->fd_uvm, 34 /* UVM_FREE */, &f);
+    memset(f, 0, sizeof f);
+    f[0] = va;
+    if (client.major < 590)
+        f[1] = allocs[i].size;
+    ioctl(d->fd_uvm, 34 /* UVM_FREE */, f);
     if (allocs[i].kind != 3) {
         memset(&o, 0, sizeof o);
         o.hRoot = d->root;
@@ -759,10 +772,27 @@ static void pb_room(struct nvrm_dev *d, struct chan *c, u32 n)
         d->prev_qmd = 0;
 }
 
+/* a channel's parameters as the driver of that major version takes them, into out (sizeof *p + 8 bytes): their size.
+   610 on: hHandleVASpace (0) at 32, hUserdMemory at 36, userdOffset and the rest 8 bytes on */
+static u32 chan_params(const NV_CHANNEL_ALLOC *p, int major, u8 *out)
+{
+    memset(out, 0, sizeof *p + 8);
+    if (major < 610) {
+        memcpy(out, p, sizeof *p);
+        return sizeof *p;
+    }
+    memcpy(out, p, 32);
+    memcpy(out + 36, p->hUserdMemory, sizeof p->hUserdMemory);
+    memcpy(out + 72, (const u8 *)p + 64, sizeof *p - 64);
+    return sizeof *p + 8;
+}
+
 static int chan_new(struct nvrm_dev *d, struct chan *c, u32 gpfifo_h, u64 gpfifo_va, u8 *gpfifo_cpu, u64 off,
                     u32 notifier, u32 engine_cls)
 {
     NV_CHANNEL_ALLOC p;
+    u8 pk[sizeof p + 8];
+    u32 pn;
     u32 tok[1];
     UVM_REGISTER_CHANNEL_PARAMS rc;
     u32 hpb;
@@ -774,7 +804,8 @@ static int chan_new(struct nvrm_dev *d, struct chan *c, u32 gpfifo_h, u64 gpfifo
     p.hContextShare = d->ctxshare;
     p.hUserdMemory[0] = gpfifo_h;
     p.userdOffset[0] = off + GPFIFO_ENTRIES * 8;
-    if (!(c->h = rm_alloc(d, d->group, d->gpfifo_class, &p, sizeof p)))
+    pn = chan_params(&p, client.major, pk);
+    if (!(c->h = rm_alloc(d, d->group, d->gpfifo_class, pk, pn)))
         return -1;
     if (!rm_alloc(d, c->h, engine_cls, 0, 0)) {
         NVOS00 o; /* (a channel without its engine's object would keep the group from being scheduled) */
@@ -821,10 +852,12 @@ static int query_gr(struct nvrm_dev *d)
     d->sm_per_tpc = info[3].data;
     d->warps_per_sm = info[4].data;
     {
-        struct { u32 map[2 * 240]; u32 n, pad; u32 rflags, rpad; u64 route; } sm;
-        memset(&sm, 0, sizeof sm);
-        if (!rm_control(d, d->subdevice, 0x2080120f /* GR_GET_SM_TO_GPC_TPC_MAPPINGS */, &sm, sizeof sm))
-            d->sms = sm.n;
+        /* (the map's SMs: 240 to 595, 512 from 610; the count, then a route, after it) */
+        static u32 sm[2 * 512 + 6];
+        const u32 maxsm = client.major >= 610 ? 512 : 240;
+        memset(sm, 0, sizeof sm);
+        if (!rm_control(d, d->subdevice, 0x2080120f /* GR_GET_SM_TO_GPC_TPC_MAPPINGS */, sm, (2 * maxsm + 6) * 4))
+            d->sms = sm[2 * maxsm];
     }
     {
         struct { u32 n; u32 l[2 * 128]; } fb;
@@ -836,9 +869,9 @@ static int query_gr(struct nvrm_dev *d)
             d->buswidth = fb.l[1], d->l2 = fb.l[3];
     }
     {
-        struct { u32 flags; char name[64]; } nm;
+        struct { u32 flags; char name[128]; } nm; /* (580, 590: the name a union with 64 UTF-16 units) */
         memset(&nm, 0, sizeof nm);
-        if (!rm_control(d, d->subdevice, 0x20800110 /* GPU_GET_NAME_STRING, ASCII */, &nm, sizeof nm))
+        if (!rm_control(d, d->subdevice, 0x20800110 /* GPU_GET_NAME_STRING, ASCII */, &nm, client.major < 595 ? 132 : 68))
             memcpy(d->name, nm.name, 63);
     }
     return 0;
@@ -1058,6 +1091,12 @@ int nvrm_ident(int ordinal, struct nvrm_dev **out, char *why)
         static struct { char drv[256], ver[256], branch[256], title[256]; u32 cl, ocl; } bv;
         if (!rm_control(d, d->root, NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2, &bv, sizeof bv))
             snprintf(d->drv, sizeof d->drv, "%s", bv.drv);
+        const char *any = getenv("NVRM_ANY_DRIVER");
+        if (sscanf(d->drv, "%d.%d", &client.major, &client.minor) < 1)
+            client.major = 0;
+        if ((client.major < NVRM_DRV_MIN || client.major > NVRM_DRV_MAX) && !(any && atoi(any)))
+            return fail("kernel driver %s: nvrm knows %d to %d (NVRM_ANY_DRIVER=1: try it anyway)", d->drv[0] ? d->drv : "of unknown version",
+                            NVRM_DRV_MIN, NVRM_DRV_MAX);
     }
     {
         UVM_INITIALIZE_PARAMS u;

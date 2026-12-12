@@ -5,6 +5,7 @@
      NVRM_VARAND=0 the fixed layout */
 #include "../nvrm.c"
 #include <stdio.h>
+#include <stddef.h>
 #include <sys/wait.h>
 
 static int bad;
@@ -60,5 +61,28 @@ int main(int argc, char **argv)
     CHECK(b[VA_LOW] == 0x1000000000ull && b[VA_CODE] == 0x20000000000ull && b[VA_HIGH] == 0x140000000000ull,
           "NVRM_VARAND=0: not the fixed layout");
     printf("%s t_cpu: address layout\n", bad ? "FAIL" : "ok");
+    /* the drivers' parameter layouts (open-gpu-kernel-modules 580.65.06 .. 621.73.04) */
+    int b0 = bad;
+    CHECK(sizeof(NV_CHANNEL_ALLOC) == 368, "NV_CHANNEL_ALLOC_PARAMS is %zu bytes, 580-595's are 368", sizeof(NV_CHANNEL_ALLOC));
+    CHECK(offsetof(NV_CHANNEL_ALLOC, hUserdMemory) == 32 && offsetof(NV_CHANNEL_ALLOC, userdOffset) == 64, "channel offsets");
+    CHECK(sizeof(NV_CHANNEL_GROUP_ALLOC) == 32 && sizeof(NV_CTXSHARE_ALLOC) == 16, "group %zu / context share %zu: 620's are 32 / 16",
+          sizeof(NV_CHANNEL_GROUP_ALLOC), sizeof(NV_CTXSHARE_ALLOC));
+    {
+        NV_CHANNEL_ALLOC p;
+        u8 o[sizeof p + 8];
+        memset(&p, 0, sizeof p);
+        p.hVASpace = 0x11, p.hUserdMemory[0] = 0x22, p.userdOffset[0] = 0x33, p.tpcConfigID = 0x44, p.hObjectError = 0x55;
+        CHECK(chan_params(&p, 595, o) == 368 && !memcmp(o, &p, 368), "595: the struct as it is");
+        u32 w;
+        u64 q;
+        CHECK(chan_params(&p, 610, o) == 376, "610: 376 bytes");
+        memcpy(&w, o + 28, 4); CHECK(w == 0x11, "610: hVASpace at 28");
+        memcpy(&w, o + 32, 4); CHECK(w == 0, "610: hHandleVASpace 0 at 32");
+        memcpy(&w, o + 36, 4); CHECK(w == 0x22, "610: hUserdMemory at 36");
+        memcpy(&q, o + 72, 8); CHECK(q == 0x33, "610: userdOffset at 72");
+        memcpy(&w, o + offsetof(NV_CHANNEL_ALLOC, tpcConfigID) + 8, 4); CHECK(w == 0x44, "610: tpcConfigID 8 bytes on");
+        memcpy(&w, o, 4); CHECK(w == 0x55, "610: hObjectError first");
+    }
+    printf("%s t_cpu: driver layouts\n", bad && !b0 ? "FAIL" : "ok");
     return bad;
 }
