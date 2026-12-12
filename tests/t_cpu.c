@@ -83,6 +83,11 @@ int main(int argc, char **argv)
         memcpy(&w, o + offsetof(NV_CHANNEL_ALLOC, tpcConfigID) + 8, 4); CHECK(w == 0x44, "610: tpcConfigID 8 bytes on");
         memcpy(&w, o, 4); CHECK(w == 0x55, "610: hObjectError first");
     }
+    {   /* (this machine's driver, if any: only that the call answers) */
+        char w[200] = "";
+        int ok = nvrm_driver_ok(w, sizeof w);
+        printf("   nvrm_driver_ok: %d%s%s\n", ok, w[0] ? ", " : "", w);
+    }
     printf("%s t_cpu: driver layouts\n", bad && !b0 ? "FAIL" : "ok");
     return bad;
 }

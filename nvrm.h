@@ -66,6 +66,9 @@ void nvrm_uuid(struct nvrm_dev *d, unsigned char uuid[16]);
 const char *nvrm_name(struct nvrm_dev *d);
 int nvrm_pstate(struct nvrm_dev *d); /* the GPU's performance state now: 0 (P0), 2 (P2), ..., -1 */
 int nvrm_count(void);
+/* 1 when nvrm knows the loaded kernel driver's version (580 to 621; NVRM_ANY_DRIVER=1: any), else 0 and why: read from
+   sysfs, no RM client - for choosing libcuda instead before opening anything */
+int nvrm_driver_ok(char *why, int n);
 /* after fork, in the child: forget the parent's devices (they are not usable here) and start again */
 void nvrm_forget(void); /* the GPUs this process can open */
 void nvrm_cc(struct nvrm_dev *d, int *major, int *minor);

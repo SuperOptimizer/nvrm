@@ -1058,6 +1058,41 @@ int nvrm_mapped(struct nvrm_dev *d, nvrm_u64 p, nvrm_u64 n)
     return 0;
 }
 
+/* the loaded kernel driver's version from sysfs (or /proc/driver/nvidia/version), no RM client: 1 when nvrm knows it
+   (580 to 621, or NVRM_ANY_DRIVER=1), else 0 and why (what a caller says when it takes libcuda instead) */
+int nvrm_driver_ok(char *why, int n)
+{
+    char b[512] = "";
+    int major = 0, minor = 0, k;
+    const char *any = getenv("NVRM_ANY_DRIVER");
+    FILE *f = fopen("/sys/module/nvidia/version", "r");
+    if (f) {
+        if (fgets(b, sizeof b, f))
+            sscanf(b, "%d.%d", &major, &minor);
+        fclose(f);
+    }
+    if (!major && (f = fopen("/proc/driver/nvidia/version", "r"))) {
+        if (fgets(b, sizeof b, f)) /* "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  595.99.02  Release Build ..." */
+            for (k = 0; b[k] && !major; k++) {
+                int a, c;
+                if (b[k] >= '0' && b[k] <= '9' && k && b[k - 1] == ' ' && sscanf(b + k, "%d.%d", &a, &c) == 2 && a >= 100)
+                    major = a, minor = c;
+            }
+        fclose(f);
+    }
+    if (any && atoi(any))
+        return 1;
+    if (major >= NVRM_DRV_MIN && major <= NVRM_DRV_MAX)
+        return 1;
+    if (why && n > 0) {
+        if (major)
+            snprintf(why, n, "kernel driver %d.%02d: nvrm knows %d to %d", major, minor, NVRM_DRV_MIN, NVRM_DRV_MAX);
+        else
+            snprintf(why, n, "no NVIDIA kernel driver version (/sys/module/nvidia/version)");
+    }
+    return 0;
+}
+
 /* GPU ordinal identified: its client, device and subdevice, classes, the GR's shape, name and UUID, but no address space
    or channels (nvrm_start's): what the device's attributes and memory need, at a few RM calls. 0 or -1 (why). */
 int nvrm_ident(int ordinal, struct nvrm_dev **out, char *why)
