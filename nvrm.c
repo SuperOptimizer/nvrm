@@ -599,7 +599,10 @@ int nvrm_range(nvrm_u64 p, nvrm_u64 *base, nvrm_u64 *size, int *kind, struct nvr
 void *nvrm_alloc(struct nvrm_dev *d, size_t size, int kind, nvrm_u64 *va)
 {
     u32 h;
+    char w[256] = "", *wsave = why_buf; /* (why a host allocation failed: said below) */
+    why_buf = w;
     void *p = alloc_h(d, size, kind, va, &h, kind == NVRM_VRAM_MAPPED ? 2u << 23 /* WRITECOMBINED */ : 0);
+    why_buf = wsave;
     if (!*va && kind == NVRM_VRAM_MAPPED) { /* (BAR1 full - 256 MB shared by every process without resizable BAR -
                                                or VRAM: what the CPU writes and the GPU reads goes to host memory) */
         static int said;
@@ -607,12 +610,16 @@ void *nvrm_alloc(struct nvrm_dev *d, size_t size, int kind, nvrm_u64 *va)
             fprintf(stderr, "mcuda: nvrm: CPU-mapped VRAM refused (BAR1 %llu MB): modules and QMDs in host memory\n",
                     (unsigned long long)(d->bar1 >> 20));
         kind = NVRM_HOST;
+        why_buf = w;
         p = alloc_h(d, size, kind, va, &h, 0);
+        why_buf = wsave;
     }
     if (*va) {
         u64 page = kind == NVRM_HOST ? 4096 : size >= (8u << 20) ? (2u << 20) : 4096;
         track(d, *va, (size + page - 1) & ~(page - 1), h, kind);
-    } else if (kind != NVRM_HOST) { /* (out of device memory: what this process holds, by kind) */
+    } else if (kind == NVRM_HOST) /* (pinned host memory: the mmap or the RM's descriptor of it - its pages pinned) */
+        fprintf(stderr, "mcuda: nvrm: %zu bytes of host memory refused: %s\n", size, w[0] ? w : "?");
+    else { /* (out of device memory: what this process holds, by kind) */
         u64 b[4] = {0}, tot = 0, fr = 0;
         int n[4] = {0}, i;
         for (i = 0; i < nallocs; i++)
