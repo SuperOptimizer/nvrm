@@ -12,7 +12,12 @@
    (SEM_EXECUTE with WFI) in host memory the CPU polls. */
 #define _GNU_SOURCE
 #include "nvrm.h"
-#include "../../sass/cubin.h"
+/* the cubin reader is sassy's (github.com/SuperOptimizer/sassy: cubin.h / cubin.c). Vendored in microc at
+   nvrm/ beside sass/, the relative path finds it; a standalone build sets NVRM_CUBIN_H (Makefile: SASS=) */
+#ifndef NVRM_CUBIN_H
+#define NVRM_CUBIN_H "../sass/cubin.h"
+#endif
+#include NVRM_CUBIN_H
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
