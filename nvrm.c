@@ -513,20 +513,23 @@ static u64 host_chunk(void)
     return c;
 }
 
+static int hostrm = -1; /* NVRM_HOSTRM (experiment) */
+static u64 alloc_page(size_t size, int kind)
+{
+    if (hostrm < 0)
+        hostrm = getenv("NVRM_HOSTRM") ? atoi(getenv("NVRM_HOSTRM")) : 0;
+    return kind == NVRM_HOST ? (hostrm == 2 && !fixed_va && size >= (2u << 20) ? 2u << 20 : 4096) : size >= (8u << 20) ? (2u << 20) : 4096;
+}
+
 static void *alloc_h(struct nvrm_dev *d, size_t size, int kind, u64 *va, u32 *h, u32 mapflags)
 {
-    u64 page = kind == NVRM_HOST ? 4096 : size >= (8u << 20) ? (2u << 20) : 4096;
+    u64 page = alloc_page(size, kind);
     u64 sz = (size + page - 1) & ~(page - 1), v;
     void *cpu = 0;
     *va = 0;
     v = fixed_va && kind == NVRM_HOST ? fixed_va : va_take(d, sz, page, va_code ? VA_CODE : kind != NVRM_VRAM ? VA_LOW : VA_HIGH);
-    static int hostrm = -1;
-    if (hostrm < 0)
-        hostrm = getenv("NVRM_HOSTRM") ? atoi(getenv("NVRM_HOSTRM")) : 0;
     if (kind == NVRM_HOST && hostrm && !fixed_va) { /* (experiment: the RM's own system memory, 2 MB pages where the size allows, CPU-mapped) */
-        const u64 pg = hostrm == 2 && sz >= (2u << 20) ? 2u << 20 : 4096;
-        sz = (sz + pg - 1) & ~(pg - 1);
-        if (!(*h = alloc_obj(d, sz, 1, pg, 0)))
+        if (!(*h = alloc_obj(d, sz, 1, page, 0)))
             return 0;
         if (!(cpu = cpu_map(d, *h, sz, v, 0, 1)))
             return 0;
@@ -669,7 +672,7 @@ void *nvrm_alloc(struct nvrm_dev *d, size_t size, int kind, nvrm_u64 *va)
         why_buf = wsave;
     }
     if (*va) {
-        u64 page = kind == NVRM_HOST ? 4096 : size >= (8u << 20) ? (2u << 20) : 4096;
+        u64 page = alloc_page(size, kind);
         track(d, *va, (size + page - 1) & ~(page - 1), h, kind);
     } else if (kind == NVRM_HOST) /* (pinned host memory: the mmap or the RM's descriptor of it - its pages pinned) */
         fprintf(stderr, "mcuda: nvrm: %zu bytes of host memory refused: %s\n", size, w[0] ? w : "?");
