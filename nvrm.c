@@ -513,16 +513,13 @@ static u64 host_chunk(void)
     return c;
 }
 
-static int hostrm = -1; /* NVRM_HOSTRM (experiment) */
 static u32 piece_h[1024]; /* (a large host allocation's pieces: alloc_h to nvrm_alloc) */
 static int npiece;
 static u64 alloc_page(size_t size, int kind)
 {
-    if (hostrm < 0)
-        hostrm = getenv("NVRM_HOSTRM") ? atoi(getenv("NVRM_HOSTRM")) : 0;
     if (kind == NVRM_HOST && !fixed_va && (u64)size > host_chunk())
         return 2u << 20; /* (a large one: the RM's system memory in 2 MB pages, in pieces - alloc_h) */
-    return kind == NVRM_HOST ? (hostrm == 2 && !fixed_va && size >= (2u << 20) ? 2u << 20 : 4096) : size >= (8u << 20) ? (2u << 20) : 4096;
+    return kind == NVRM_HOST ? 4096 : size >= (8u << 20) ? (2u << 20) : 4096;
 }
 
 static void *alloc_h(struct nvrm_dev *d, size_t size, int kind, u64 *va, u32 *h, u32 mapflags)
@@ -565,16 +562,6 @@ static void *alloc_h(struct nvrm_dev *d, size_t size, int kind, u64 *va, u32 *h,
         *h = piece_h[0];
         *va = v;
         return (void *)(size_t)v;
-    }
-    if (kind == NVRM_HOST && hostrm && !fixed_va) { /* (experiment: the RM's own system memory, 2 MB pages where the size allows, CPU-mapped) */
-        if (!(*h = alloc_obj(d, sz, 1, page, 0)))
-            return 0;
-        if (!(cpu = cpu_map(d, *h, sz, v, 0, 1)))
-            return 0;
-        if (gpu_map(d, *h, sz, v))
-            return 0;
-        *va = v;
-        return cpu;
     }
     if (kind == NVRM_HOST) {
         static u32 next_h = 0xcf000000; /* (the handle of an OS descriptor is the client's choice) */
