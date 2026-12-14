@@ -533,11 +533,15 @@ static void *alloc_h(struct nvrm_dev *d, size_t size, int kind, u64 *va, u32 *h,
     *va = 0;
     v = fixed_va && kind == NVRM_HOST ? fixed_va : va_take(d, sz, page, va_code ? VA_CODE : kind != NVRM_VRAM ? VA_LOW : VA_HIGH);
     if (kind == NVRM_HOST && !fixed_va && sz > host_chunk()) {
-        /* Over 4 GB: the RM's own system memory in 2 MB pages, in 4 GB pieces, CPU-mapped and GPU-mapped back to back in one
+        /* Over 4 GB: the RM's own system memory in 2 MB pages, in 1 GB pieces, CPU-mapped and GPU-mapped back to back in one
            UVM range. With 4 KB GPU pages the RM mapped about 34 GB of host memory a process and refused the rest (status
            0x51; OS descriptors or its own memory alike, in 1 or 4 GB pieces); with 2 MB pages 64 GB went (job 141). One
            46.8 GB object of 2 MB pages was refused too (status 0xffff): pieces. The handles: piece_h (nvrm_alloc keeps them). */
-        const u64 ch = host_chunk();
+        /* (pieces of 1 GB, NVRM_HOSTPIECE: one of 4 or 8 GB of 2 MB pages was refused at its mapping, status 0xffff; 64 of
+           1 GB went) */
+        static u64 ch;
+        if (!ch)
+            ch = getenv("NVRM_HOSTPIECE") && atoll(getenv("NVRM_HOSTPIECE")) > 0 ? ((u64)atoll(getenv("NVRM_HOSTPIECE")) + (2u << 20) - 1) & ~((2ull << 20) - 1) : 1ull << 30;
         u64 off;
         UVM_CREATE_EXTERNAL_RANGE_PARAMS r;
         memset(&r, 0, sizeof r);
