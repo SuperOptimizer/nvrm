@@ -520,6 +520,21 @@ static void *alloc_h(struct nvrm_dev *d, size_t size, int kind, u64 *va, u32 *h,
     void *cpu = 0;
     *va = 0;
     v = fixed_va && kind == NVRM_HOST ? fixed_va : va_take(d, sz, page, va_code ? VA_CODE : kind != NVRM_VRAM ? VA_LOW : VA_HIGH);
+    static int hostrm = -1;
+    if (hostrm < 0)
+        hostrm = getenv("NVRM_HOSTRM") ? atoi(getenv("NVRM_HOSTRM")) : 0;
+    if (kind == NVRM_HOST && hostrm && !fixed_va) { /* (experiment: the RM's own system memory, 2 MB pages where the size allows, CPU-mapped) */
+        const u64 pg = hostrm == 2 && sz >= (2u << 20) ? 2u << 20 : 4096;
+        sz = (sz + pg - 1) & ~(pg - 1);
+        if (!(*h = alloc_obj(d, sz, 1, pg, 0)))
+            return 0;
+        if (!(cpu = cpu_map(d, *h, sz, v, 0, 1)))
+            return 0;
+        if (gpu_map(d, *h, sz, v))
+            return 0;
+        *va = v;
+        return cpu;
+    }
     if (kind == NVRM_HOST) {
         static u32 next_h = 0xcf000000; /* (the handle of an OS descriptor is the client's choice) */
         NVOS02_FD m;
@@ -557,8 +572,12 @@ static void *alloc_h(struct nvrm_dev *d, size_t size, int kind, u64 *va, u32 *h,
             }
             if (!off)
                 *h = m.p.hObjectNew;
-            if (sz > ch && gpu_map_r(d, m.p.hObjectNew, n, v + off, 0))
+            if (sz > ch && gpu_map_r(d, m.p.hObjectNew, n, v + off, 0)) {
+                char t[256];
+                snprintf(t, sizeof t, "%s", why_buf ? why_buf : "");
+                fail("%s (the piece at +%llu MB of %llu MB)", t, (unsigned long long)(off >> 20), (unsigned long long)(sz >> 20));
                 return 0;
+            }
         }
         if (sz > ch) {
             *va = v;

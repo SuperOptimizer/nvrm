@@ -310,8 +310,26 @@ static int prof_summary(const char *path, int top)
     return 0;
 }
 
+/* hostmax [GB] [N]: host allocations of GB (1) each, up to N (64): how many the GPU maps before one is refused, and why */
+static int hostmax(int gb, int n)
+{
+    char why[256] = "";
+    struct nvrm_dev *d = 0;
+    nvrm_u64 va;
+    int i;
+    if (nvrm_open(0, &d, why) || !d)
+        return fprintf(stderr, "nvrmtool hostmax: %s\n", why), 1;
+    for (i = 0; i < n; i++)
+        if (!nvrm_alloc(d, (size_t)gb << 30, NVRM_HOST, &va))
+            break;
+    printf("hostmax: %d of %d allocations of %d GB mapped (%d GB)\n", i, n, gb, i * gb);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 2 && !strcmp(argv[1], "hostmax"))
+        return hostmax(argc >= 3 ? atoi(argv[2]) : 1, argc >= 4 ? atoi(argv[3]) : 64);
     if (argc >= 3 && !strcmp(argv[1], "prof"))
         return prof_summary(argv[2], argc >= 4 ? atoi(argv[3]) : 20);
     setvbuf(stdout, 0, _IOLBF, 0);
