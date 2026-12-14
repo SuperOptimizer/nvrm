@@ -514,10 +514,14 @@ static u64 host_chunk(void)
 }
 
 static int hostrm = -1; /* NVRM_HOSTRM (experiment) */
+static u32 piece_h[1024]; /* (a large host allocation's pieces: alloc_h to nvrm_alloc) */
+static int npiece;
 static u64 alloc_page(size_t size, int kind)
 {
     if (hostrm < 0)
         hostrm = getenv("NVRM_HOSTRM") ? atoi(getenv("NVRM_HOSTRM")) : 0;
+    if (kind == NVRM_HOST && !fixed_va && (u64)size > host_chunk())
+        return 2u << 20; /* (a large one: the RM's system memory in 2 MB pages, in pieces - alloc_h) */
     return kind == NVRM_HOST ? (hostrm == 2 && !fixed_va && size >= (2u << 20) ? 2u << 20 : 4096) : size >= (8u << 20) ? (2u << 20) : 4096;
 }
 
@@ -528,6 +532,36 @@ static void *alloc_h(struct nvrm_dev *d, size_t size, int kind, u64 *va, u32 *h,
     void *cpu = 0;
     *va = 0;
     v = fixed_va && kind == NVRM_HOST ? fixed_va : va_take(d, sz, page, va_code ? VA_CODE : kind != NVRM_VRAM ? VA_LOW : VA_HIGH);
+    if (kind == NVRM_HOST && !fixed_va && sz > host_chunk()) {
+        /* Over 4 GB: the RM's own system memory in 2 MB pages, in 4 GB pieces, CPU-mapped and GPU-mapped back to back in one
+           UVM range. With 4 KB GPU pages the RM mapped about 34 GB of host memory a process and refused the rest (status
+           0x51; OS descriptors or its own memory alike, in 1 or 4 GB pieces); with 2 MB pages 64 GB went (job 141). One
+           46.8 GB object of 2 MB pages was refused too (status 0xffff): pieces. The handles: piece_h (nvrm_alloc keeps them). */
+        const u64 ch = host_chunk();
+        u64 off;
+        UVM_CREATE_EXTERNAL_RANGE_PARAMS r;
+        memset(&r, 0, sizeof r);
+        r.base = v, r.length = sz;
+        if (uvm(d, d->fd_uvm, UVM_CREATE_EXTERNAL_RANGE, &r, &r.rmStatus))
+            return 0;
+        npiece = 0;
+        for (off = 0; off < sz; off += ch) {
+            const u64 n = sz - off < ch ? sz - off : ch;
+            u32 hh = alloc_obj(d, n, 1, page, 0);
+            if (!hh || npiece == (int)(sizeof piece_h / sizeof *piece_h))
+                return 0;
+            piece_h[npiece++] = hh;
+            if (!cpu_map(d, hh, n, v + off, 0, 1) || gpu_map_r(d, hh, n, v + off, 0)) {
+                char t[256];
+                snprintf(t, sizeof t, "%s", why_buf ? why_buf : "");
+                fail("%s (host memory: the piece at +%llu MB of %llu MB)", t, (unsigned long long)(off >> 20), (unsigned long long)(sz >> 20));
+                return 0;
+            }
+        }
+        *h = piece_h[0];
+        *va = v;
+        return (void *)(size_t)v;
+    }
     if (kind == NVRM_HOST && hostrm && !fixed_va) { /* (experiment: the RM's own system memory, 2 MB pages where the size allows, CPU-mapped) */
         if (!(*h = alloc_obj(d, sz, 1, page, 0)))
             return 0;
@@ -609,6 +643,8 @@ struct alloc {
     u32 h;
     int kind; /* NVRM_*, or 3: host memory registered (the caller's) */
     struct nvrm_dev *d;
+    u32 *ph;  /* (host memory in pieces: their handles) */
+    int nph;
 };
 static struct alloc *allocs;
 static int nallocs, capallocs;
@@ -621,6 +657,7 @@ static void track(struct nvrm_dev *d, u64 va, u64 size, u32 h, int kind)
     }
     allocs[nallocs].va = va, allocs[nallocs].size = size, allocs[nallocs].h = h, allocs[nallocs].kind = kind;
     allocs[nallocs].d = d;
+    allocs[nallocs].ph = 0, allocs[nallocs].nph = 0;
     nallocs++;
 }
 
@@ -657,6 +694,7 @@ void *nvrm_alloc(struct nvrm_dev *d, size_t size, int kind, nvrm_u64 *va)
 {
     u32 h;
     char w[256] = "", *wsave = why_buf; /* (why a host allocation failed: said below) */
+    npiece = 0;
     why_buf = w;
     void *p = alloc_h(d, size, kind, va, &h, kind == NVRM_VRAM_MAPPED ? 2u << 23 /* WRITECOMBINED */ : 0);
     why_buf = wsave;
@@ -674,6 +712,11 @@ void *nvrm_alloc(struct nvrm_dev *d, size_t size, int kind, nvrm_u64 *va)
     if (*va) {
         u64 page = alloc_page(size, kind);
         track(d, *va, (size + page - 1) & ~(page - 1), h, kind);
+        if (kind == NVRM_HOST && npiece > 0) {
+            allocs[nallocs - 1].ph = malloc(npiece * sizeof *piece_h);
+            memcpy(allocs[nallocs - 1].ph, piece_h, npiece * sizeof *piece_h);
+            allocs[nallocs - 1].nph = npiece;
+        }
     } else if (kind == NVRM_HOST) /* (pinned host memory: the mmap or the RM's descriptor of it - its pages pinned) */
         fprintf(stderr, "mcuda: nvrm: %zu bytes of host memory refused: %s\n", size, w[0] ? w : "?");
     else { /* (out of device memory: what this process holds, by kind) */
@@ -716,14 +759,15 @@ int nvrm_free(struct nvrm_dev *d, nvrm_u64 va)
     ioctl(d->fd_uvm, 34 /* UVM_FREE */, f);
     if (allocs[i].kind != 3) {
         /* (host memory in pieces: their descriptors' consecutive handles) */
-        u64 k, nch = allocs[i].kind == NVRM_HOST ? (allocs[i].size + host_chunk() - 1) / host_chunk() : 1;
+        u64 k, nch = allocs[i].nph ? (u64)allocs[i].nph : allocs[i].kind == NVRM_HOST ? (allocs[i].size + host_chunk() - 1) / host_chunk() : 1;
         for (k = 0; k < nch; k++) {
             memset(&o, 0, sizeof o);
             o.hRoot = d->root;
             o.hObjectParent = d->device;
-            o.hObjectOld = allocs[i].h + (u32)k;
+            o.hObjectOld = allocs[i].nph ? allocs[i].ph[k] : allocs[i].h + (u32)k;
             nv_ioctl(d->fd_ctl, NV_ESC_RM_FREE, &o, sizeof o);
         }
+        free(allocs[i].ph);
         if (allocs[i].kind != NVRM_VRAM)
             munmap((void *)(size_t)va, allocs[i].size);
     }
