@@ -560,9 +560,9 @@ static u32 alloc_obj(struct nvrm_dev *d, u64 size, int sysmem, u64 page, int con
     p.type = sysmem ? 13 /* NOTIFIER */ : 0 /* IMAGE */;
     p.flags = 0x8000 /* MAP_NOT_REQUIRED */ | 0x100 /* ALIGNMENT_FORCE */ | 0x1 /* IGNORE_BANK_PLACEMENT */ |
               (sysmem ? 0 : 0x10000 /* PERSISTENT_VIDMEM */);
-    p.attr = ((contig ? 2u : 3u) << 27) /* PHYSICALITY */ | (page > 4096 ? 3u << 23 : 0) /* PAGE_SIZE_HUGE */ |
+    p.attr = ((contig ? 2u : 3u) << 27) /* PHYSICALITY */ | (page > (64u << 10) ? 3u << 23 : page > 4096 ? 2u << 23 : 0) /* PAGE_SIZE_HUGE, _BIG */ |
              (sysmem ? 1u << 25 : 0) /* LOCATION_PCI */;
-    p.attr2 = ((sysmem ? 2u : 1u) << 2) /* GPU_CACHEABLE */ | (page > 4096 ? 1u << 20 : 0) /* HUGE_2MB */ | 1 /* PREFER_NO_ZBC */;
+    p.attr2 = ((sysmem ? 2u : 1u) << 2) /* GPU_CACHEABLE */ | (page > (64u << 10) ? 1u << 20 : 0) /* HUGE_2MB */ | 1 /* PREFER_NO_ZBC */;
     p.format = 6;
     p.size = size;
     p.alignment = page;
@@ -593,7 +593,21 @@ static u64 alloc_page(size_t size, int kind)
 {
     if (kind == NVRM_HOST && !fixed_va && (u64)size > host_chunk())
         return 2u << 20; /* (a large one: the RM's system memory in 2 MB pages, in pieces - alloc_h) */
-    return kind == NVRM_HOST ? 4096 : size >= (8u << 20) ? (2u << 20) : 4096;
+    /* (device memory: 2 MB pages from 8 MB, and from 2 MB where rounding up wastes no more than a quarter; 64 KB pages from
+       64 KB. It was 4 KB under 8 MB: recon's 180 x 4800 complex FFT, 6.9 MB, read down its columns - a row apart, 38 KB -
+       was 17.3 us a pass against libcuda's 15.2, the kernels the same. NVRM_VPAGE=0: as it was) */
+    static int vp0 = -1;
+    int vp;
+    if (vp0 < 0)
+        vp0 = !(getenv("NVRM_VPAGE") && !atoi(getenv("NVRM_VPAGE")));
+    vp = vp0;
+    if (kind == NVRM_HOST)
+        return 4096;
+    if (kind != NVRM_VRAM) /* (CPU-mapped: as it was) */
+        vp = 0;
+    if (size >= (8u << 20) || (vp && size >= (2u << 20) && ((((u64)size + (2u << 20) - 1) & ~((2ull << 20) - 1)) - size) * 4 <= size))
+        return 2u << 20;
+    return vp && size >= (64u << 10) ? 64u << 10 : 4096;
 }
 
 static void *alloc_h(struct nvrm_dev *d, size_t size, int kind, u64 *va, u32 *h, u32 mapflags)
