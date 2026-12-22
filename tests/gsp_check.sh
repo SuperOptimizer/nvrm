@@ -1,5 +1,5 @@
 #!/bin/sh
-# tests/gsp_check.sh: the start of a card's firmware (gsp.c) against others' work, which has to be there:
+# tests/gsp_check.sh: the start of a card's firmware and its memory (gsp.c, gsp_mem.c) against others' work, which has to be there:
 #   OGK="DIR..."      open-gpu-kernel-modules at 570.144, 570.190 or both: the structures (gsp_abi.h) are NVIDIA's, and
 #                     so are the sizes in gsp.c's table
 #   TINYGRAD=DIR      its start of the same card, with made-up firmware (which must give tests/gsp_tinygrad.txt) and
@@ -30,7 +30,7 @@ for d in $OGK; do
     fi
 done
 [ -n "$TINYGRAD" ] || { echo "-- tinygrad: not done (TINYGRAD=)"; exit $bad; }
-$CC -O2 -shared -fPIC -o "$T/card.so" tests/fakecard.c && $CC -O2 -o "$T/t_gsp" tests/t_gsp.c tests/fakecard.c gsp.c && "$T/t_gsp" firmware "$T/fw" || exit 1
+$CC -O2 -shared -fPIC -o "$T/card.so" tests/fakecard.c && $CC -O2 -o "$T/t_gsp" tests/t_gsp.c tests/t_gsp_mem.c tests/fakecard.c gsp.c gsp_mem.c && "$T/t_gsp" firmware "$T/fw" || exit 1
 for fw in "$T/fw" $FW; do
     "$T/t_gsp" log "$fw" > "$T/ours" && python3 tests/gsp_tinygrad.py "$TINYGRAD" "$T/card.so" "$fw" "$T/theirs" || { cat "$T/ours"; bad=1; continue; }
     "$T/t_gsp" compare "$T/ours" "$T/theirs" || bad=1

@@ -1,6 +1,8 @@
 /* tests/t_vfio.c: gsp_vfio.c on a device that is there, though none of NVIDIA's: QEMU's teaching device (-device edu,
    dma_mask=0xffffffffffff), which copies memory. In a machine with it, under Linux or micros (not part of make test):
-     mcc -static -o t_vfio tests/t_vfio.c; t_vfio PCI-ADDRESS */
+     mcc -static -o t_vfio tests/t_vfio.c; t_vfio PCI-ADDRESS [ANOTHER]
+   ANOTHER: one with memory behind BAR1, which has 0x1 at its start (-device vmxnet3) */
+#define IOVA_LOW (256ull << 20) /* (its registers take 32 bits at a time: below 4 GB) */
 #include "../gsp_vfio.c"
 
 #define CHECK(x) do { if (!(x)) { printf("t_vfio: line %d: %s\n", __LINE__, #x); return 1; } } while (0)
@@ -21,9 +23,9 @@ int main(int argc, char **argv)
     static gsp_u64 one[512], many[1024], more[16];
     char why[256] = "";
     struct gsp_bus b;
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 3) return 2;
     if (gsp_vfio_open(&b, argv[1], why)) return printf("t_vfio: %s\n", why), 1;
-    ((struct vfio *)b.at)->iova = 256 << 20; /* (its registers take 32 bits at a time: below 4 GB) */
+    CHECK(!b.vram && !b.vram_size);
     printf("t_vfio: %s an I/O MMU\n", ((struct vfio *)b.at)->noiommu ? "without" : "with");
     CHECK((b.rd(b.at, 0) & 0xffff) == 0xed && b.cfg(b.at, 0, 4) == 0x11e81234 && b.cfg(b.at, 0, 2) == 0x1234 && b.bar[0]);
     b.wr(b.at, 4, 0x12345678);
@@ -55,12 +57,36 @@ int main(int argc, char **argv)
         CHECK(!p[0] && !p[65535]);
         p[0] = p[65535] = 1, b.dma_free(b.at, p, 64 * 1024);
     }
+    /* more of them than one would think: with an I/O MMU each in one piece for the card, the large ones for large pages,
+       and all addresses are free again at the end */
+    static struct { char *p; gsp_u64 at; size_t n; } a[300];
+    struct vfio *v = b.at;
+    gsp_u64 left = v->iova.left;
+    for (int r = 0; r < 3; r++) {
+        for (int i = r; i < 300; i += r + 1) {
+            if (a[i].p) continue;
+            a[i].n = i % 50 ? (size_t)(i % 7 + 1) * PG : i % 100 ? 4 << 20 : 64 * 1024;
+            if (!(a[i].p = b.dma(b.at, a[i].n, 0, many, why))) return printf("t_vfio: %d: %s\n", i, why), 1;
+            a[i].at = many[0], a[i].p[a[i].n - 1] = 1;
+            for (size_t k = 1; !v->noiommu && k < a[i].n / PG; k++) CHECK(many[k] == many[0] + k * PG);
+            CHECK(v->noiommu || !(many[0] % (a[i].n > 1 << 20 ? 2 << 20 : a[i].n >= 65536 ? 65536 : PG)));
+            for (int k = 0; !v->noiommu && k < 300; k++) CHECK(k == i || !a[k].p || a[k].at + a[k].n <= a[i].at || a[i].at + a[i].n <= a[k].at);
+        }
+        for (int i = 0; i < 300; i += r == 2 ? 1 : 3) if (a[i].p) b.dma_free(b.at, a[i].p, a[i].n), a[i].p = 0;
+    }
+    CHECK(v->iova.left == left && !v->nmap && v->iova.n == 1);
     gsp_u64 t = b.now(b.at);
     b.wait(b.at, 20000), t = b.now(b.at) - t;
     CHECK(t >= 20000 && t < 2000000);
     gsp_vfio_close(&b);
     if (gsp_vfio_open(&b, argv[1], why)) return printf("t_vfio: again: %s\n", why), 1;
     gsp_vfio_close(&b);
+    if (argc == 3) {
+        if (gsp_vfio_open(&b, argv[2], why)) return printf("t_vfio: %s\n", why), 1;
+        CHECK(b.vram && b.vram_size == 4096 && *(volatile gsp_u32 *)b.vram == 1 && b.bar[1]);
+        gsp_vfio_close(&b);
+        printf("t_vfio: BAR1 is there\n");
+    }
     CHECK(gsp_vfio_open(&b, "#0", why) && strstr(why, "no NVIDIA GPU"));
     CHECK(gsp_vfio_open(&b, "0000:77:00.0", why));
     printf("t_vfio: ok\n");

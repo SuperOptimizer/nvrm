@@ -70,7 +70,7 @@ struct gsp_rpc { gsp_u32 version, sig, length, fn, result, result2, seq, spare; 
 #define GSP_RPC_PENDING 0xffffffffu
 
 enum { /* NV_VGPU_MSG_FUNCTION_* */
-    RPC_FREE = 10, RPC_UNLOADING = 47, RPC_STATIC_INFO = 65, RPC_CONTINUED = 71, RPC_SYSTEM_INFO = 72, RPC_REGISTRY = 73,
+    RPC_FREE = 10, RPC_UNLOADING = 47, RPC_SET_PAGE_DIRECTORY = 54, RPC_STATIC_INFO = 65, RPC_CONTINUED = 71, RPC_SYSTEM_INFO = 72, RPC_REGISTRY = 73,
     RPC_CONTROL = 76, RPC_ALLOC = 103,
     /* NV_VGPU_MSG_EVENT_* */
     EV_INIT_DONE = 0x1001, EV_CPU_SEQUENCER = 0x1002, EV_MMU_FAULT = 0x1005, EV_ERROR_LOG = 0x1006
@@ -96,6 +96,30 @@ struct gsp_alloc { gsp_u32 client, parent, object, cls, status, size, flags, pad
 struct gsp_control { gsp_u32 client, object, cmd, status, size, flags; };
 struct gsp_free { gsp_u32 client, parent, object, status; };
 struct gsp_unload { gsp_u8 suspending, gc6, pad[2]; gsp_u32 level; };
+
+/* rpc_set_page_directory_v with its NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05: the address space is somebody else's,
+   and there are its page tables. NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS */
+struct gsp_set_dir { gsp_u32 client, device, pasid, pad; gsp_u64 at; gsp_u32 entries, flags, vaspace, channel, subdevice, pasid2; };
+struct gsp_unset_dir { gsp_u32 vaspace, subdevice; };
+#define GSP_UNSET_PAGE_DIRECTORY 0x801814u
+/* NV90F1_CTRL_VASPACE_COPY_SERVER_RESERVED_PDES_PARAMS */
+struct gsp_level { gsp_u64 at, size; gsp_u32 aperture; gsp_u8 shift, pad[3]; };
+struct gsp_levels { gsp_u32 subdevice, subdevice_id; gsp_u64 page, first, last; gsp_u32 n, pad; struct gsp_level level[6]; };
+#define GSP_COPY_SERVER_RESERVED_PDES 0x90f10106u
+
+/* The page tables' entries (dev_mmu.h: NV_MMU_VER3_*). All of them have where in bits 51:12. An entry for a page: valid,
+   where it is (0 the card's memory, 2 the computer's), "PCF" (0 cached, 1 not: read, written, atomics), a kind; for a
+   table: where that is (1, 2), "PCF" 2. */
+#define GSP_PTE_VRAM 0x601ull
+#define GSP_PTE_HOST 0x60dull
+#define GSP_PDE_VRAM 0x12ull
+#define GSP_ENTRY_AT 0x000ffffffffff000ull
+#define GSP_ENTRY_VALID 1ull
+/* NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE: all addresses of all spaces, seen by everybody, and what was written before it
+   has arrived; the top bit starts it, and is 0 when it is done */
+#define GSP_MMU_INVALIDATE 0xb830b0u
+#define GSP_INVALIDATE_ALL 0x800000c3u
+#define GSP_INVALIDATE_BUSY 0x80000000u
 
 /* GspStaticConfigInfo: what the GSP found out about the card */
 struct gsp_fb_region { gsp_u64 base, limit, reserved; gsp_u32 performance; gsp_u8 compressed, iso, protected_, black[17]; };

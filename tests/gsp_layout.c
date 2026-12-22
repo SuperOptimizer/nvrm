@@ -24,7 +24,14 @@
 #include "msgq/msgq_priv.h"
 #include "rmRiscvUcode.h"
 #include "ctrl/ctrl2080.h"
-#include "gsp_abi.h"
+#include "ctrl/ctrl0080.h"
+#include "ctrl/ctrl90f1.h"
+#include "gpu/mem_mgr/virt_mem_allocator.h"
+#include "mmu/gmmu_fmt.h"
+#include "mem_mgr/gpu_vaspace.h"
+#include "published/hopper/gh100/dev_mmu.h"
+#include "published/blackwell/gb100/dev_vm.h"
+#include "gsp.h"
 
 #define SIZE(o, t) _Static_assert(sizeof(struct o) == sizeof(t), #o " is not as large as " #t)
 #define F(o, a, t, b) _Static_assert(__builtin_offsetof(struct o, a) == __builtin_offsetof(t, b) && sizeof(((struct o *)0)->a) == sizeof(((t *)0)->b), #o "." #a " is not " #t "." #b)
@@ -92,6 +99,32 @@ F(gsp_alloc, status, rpc_gsp_rm_alloc_v, status); F(gsp_alloc, size, rpc_gsp_rm_
 F(gsp_control, client, rpc_gsp_rm_control_v, hClient); F(gsp_control, object, rpc_gsp_rm_control_v, hObject); F(gsp_control, cmd, rpc_gsp_rm_control_v, cmd); F(gsp_control, status, rpc_gsp_rm_control_v, status);
 F(gsp_control, size, rpc_gsp_rm_control_v, paramsSize); F(gsp_control, flags, rpc_gsp_rm_control_v, flags); F(gsp_unload, level, rpc_unloading_guest_driver_v, newLevel);
 F(gsp_free, client, rpc_free_v, params.hRoot); F(gsp_free, parent, rpc_free_v, params.hObjectParent); F(gsp_free, object, rpc_free_v, params.hObjectOld); F(gsp_free, status, rpc_free_v, params.status);
+
+SIZE(gsp_set_dir, rpc_set_page_directory_v); SIZE(gsp_unset_dir, NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS); SIZE(gsp_levels, NV90F1_CTRL_VASPACE_COPY_SERVER_RESERVED_PDES_PARAMS);
+F(gsp_set_dir, client, rpc_set_page_directory_v, hClient); F(gsp_set_dir, device, rpc_set_page_directory_v, hDevice); F(gsp_set_dir, pasid, rpc_set_page_directory_v, pasid);
+F(gsp_set_dir, at, rpc_set_page_directory_v, params.physAddress); F(gsp_set_dir, entries, rpc_set_page_directory_v, params.numEntries); F(gsp_set_dir, flags, rpc_set_page_directory_v, params.flags);
+F(gsp_set_dir, vaspace, rpc_set_page_directory_v, params.hVASpace); F(gsp_set_dir, channel, rpc_set_page_directory_v, params.chId); F(gsp_set_dir, subdevice, rpc_set_page_directory_v, params.subDeviceId); F(gsp_set_dir, pasid2, rpc_set_page_directory_v, params.pasid);
+F(gsp_unset_dir, vaspace, NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS, hVASpace); F(gsp_unset_dir, subdevice, NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS, subDeviceId);
+#define L NV90F1_CTRL_VASPACE_COPY_SERVER_RESERVED_PDES_PARAMS
+F(gsp_levels, subdevice, L, hSubDevice); F(gsp_levels, subdevice_id, L, subDeviceId); F(gsp_levels, page, L, pageSize); F(gsp_levels, first, L, virtAddrLo); F(gsp_levels, last, L, virtAddrHi); F(gsp_levels, n, L, numLevelsToCopy); F(gsp_levels, level, L, levels);
+F(gsp_levels, level[1].at, L, levels[1].physAddress); F(gsp_levels, level[1].size, L, levels[1].size); F(gsp_levels, level[1].aperture, L, levels[1].aperture); F(gsp_levels, level[1].shift, L, levels[1].pageShift);
+V(RPC_SET_PAGE_DIRECTORY, NV_VGPU_MSG_FUNCTION_SET_PAGE_DIRECTORY); V(GSP_UNSET_PAGE_DIRECTORY, NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY); V(GSP_COPY_SERVER_RESERVED_PDES, NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES);
+V(1 << 3, DRF_DEF(0080, _CTRL_DMA_SET_PAGE_DIRECTORY_FLAGS, _ALL_CHANNELS, _TRUE) | DRF_DEF(0080, _CTRL_DMA_SET_PAGE_DIRECTORY_FLAGS, _APERTURE, _VIDMEM)); V(1, GMMU_APERTURE_VIDEO);
+V(GSP_VA_ITS, SPLIT_VAS_SERVER_RM_MANAGED_VA_START); V(GSP_VA_ITS_SIZE, SPLIT_VAS_SERVER_RM_MANAGED_VA_SIZE);
+V(1 << 3 | 1 << 6, NV_VASPACE_ALLOCATION_FLAGS_IS_EXTERNALLY_OWNED | NV_VASPACE_ALLOCATION_FLAGS_ENABLE_PAGE_FAULTING);
+#define PTE(f, v) DRF_DEF64(_MMU_VER3, _PTE, f, v)
+#define PDE(f, v) DRF_DEF64(_MMU_VER3, _PDE, f, v)
+V(GSP_PTE_VRAM, PTE(_VALID, _TRUE) | PTE(_APERTURE, _VIDEO_MEMORY) | PTE(_PCF, _REGULAR_RW_ATOMIC_CACHED_ACE) | DRF_NUM64(_MMU_VER3, _PTE, _KIND, 6));
+V(GSP_PTE_HOST, PTE(_VALID, _TRUE) | PTE(_APERTURE, _SYSTEM_COHERENT_MEMORY) | PTE(_PCF, _REGULAR_RW_ATOMIC_UNCACHED_ACE) | DRF_NUM64(_MMU_VER3, _PTE, _KIND, 6));
+V(GSP_PDE_VRAM, PDE(_IS_PTE, _FALSE) | PDE(_APERTURE, _VIDEO_MEMORY) | PDE(_PCF, _VALID_CACHED_ATS_NOT_ALLOWED));
+V(GSP_ENTRY_AT, DRF_SHIFTMASK64(NV_MMU_VER3_PTE_ADDRESS)); V(GSP_ENTRY_AT, DRF_SHIFTMASK64(NV_MMU_VER3_PDE_ADDRESS));
+/* (the two halves of level 4: the first for 64 KB pages, whose table can be at a multiple of 256; the second as an entry of its own) */
+V(1ull << 1 | 2ull << 3, DRF_DEF64(_MMU_VER3, _DUAL_PDE, _APERTURE_BIG, _VIDEO_MEMORY) | DRF_DEF64(_MMU_VER3, _DUAL_PDE, _PCF_BIG, _VALID_CACHED_ATS_NOT_ALLOWED)); V(8, DRF_BASE(NV_MMU_VER3_DUAL_PDE_ADDRESS_BIG)); V(16, NV_MMU_VER3_DUAL_PDE__SIZE);
+V(64 + 1, DRF_BASE(NV_MMU_VER3_DUAL_PDE_APERTURE_SMALL)); V(64 + 3, DRF_BASE(NV_MMU_VER3_DUAL_PDE_PCF_SMALL)); V(64 + 12, DRF_BASE(NV_MMU_VER3_DUAL_PDE_ADDRESS_SMALL));
+#define INV(f, v) DRF_DEF(_VIRTUAL_FUNCTION_PRIV, _MMU_INVALIDATE, f, v)
+V(GSP_MMU_INVALIDATE, DRF_BASE(NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET) + NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE);
+V(GSP_INVALIDATE_ALL, INV(_ALL_VA, _TRUE) | INV(_ALL_PDB, _TRUE) | INV(_SYS_MEMBAR, _TRUE) | INV(_ACK, _GLOBALLY) | INV(_TRIGGER, _TRUE));
+V(GSP_INVALIDATE_BUSY, INV(_TRIGGER, _TRUE));
 
 SIZE(gsp_static, GspStaticConfigInfo); SIZE(gsp_fb_region, NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO);
 F(gsp_static, nregions, GspStaticConfigInfo, fbRegionInfoParams.numFBRegions); F(gsp_static, region, GspStaticConfigInfo, fbRegionInfoParams.fbRegion); F(gsp_static, fb_length, GspStaticConfigInfo, fb_length);

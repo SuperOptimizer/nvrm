@@ -1,4 +1,4 @@
-/* tests/t_gsp.c: the start of a card's firmware (gsp.c) against a card that is not there (fakecard.c); no GPU, no driver,
+/* tests/t_gsp.c: the start of a card's firmware (gsp.c) against a card that is not there (fakecard.c), and its memory (t_gsp_mem.c); no GPU, no driver,
    no firmware of NVIDIA's needed (make test).
      t_gsp                     everything below, with made-up firmware
      t_gsp firmware DIR [VER]  only makes that firmware
@@ -19,7 +19,8 @@ typedef gsp_u32 u32;
 typedef gsp_u64 u64;
 static int bad;
 #define CHECK(c, ...) do { if (!(c)) printf("FAIL %s:%d: ", __FILE__, __LINE__), printf(__VA_ARGS__), printf("\n"), bad++; } while (0)
-enum { ROOT = 0xc1e00004, DEV = 0xcf000001, SUB = 0xcf000002 };
+enum { ROOT = 0xc1e00004, DEV = 0xcf000001, SUB = 0xcf000002, SPACE = 0xcf000003 };
+int memory(const char *dir);
 
 /* ---- made-up firmware ---- */
 static void noise(u8 *p, size_t n, u32 seed) { for (size_t i = 0; i < n; i++) seed = seed * 1103515245 + 12345, p[i] = (u8)(seed >> 16); }
@@ -96,6 +97,28 @@ static int objects(struct gsp *g)
     CHECK(info[1] == 2 && !strcmp((char *)(info + 3) + 84, "graphics"), "the engines: %u", info[1]);
     return e != 0;
 }
+/* The firmware's address space, and pages of all sizes that tinygrad knows (not 64 KB), in the card's memory and the
+   computer's; the same as in gsp_tinygrad.py */
+static void pages(struct gsp *g)
+{
+    struct { u32 index, flags; u64 size, start, limit; u32 big, pad; u64 base; } p = {0};
+    static struct gsp_seg apart[30];
+    static const struct { u64 va; struct gsp_seg s; int host; } t[] = {
+        {0x2000000000, {0x40000000, 0x60000000}, 0}, {0x2080200000, {0x80200000, 6 << 20}, 0}, {0x20c0001000, {0x90005000, 3 << 20}, 0},
+        {0x2100000000, {0x300000000, 4 << 20}, 1}, {0x3fffff8000, {0xa0001000, 16 << 12}, 0}, {0xf0000123456000, {0xb0001000, 1 << 12}, 0}
+    };
+    struct gsp_mem *m = gsp_mem_open(g);
+    CHECK(m, "memory: %s", gsp_why(g));
+    if (!m) return;
+    long e = gsp_rm_alloc(g, ROOT, DEV, SPACE, 0x90f1, &p, sizeof p);
+    if (!e) e = gsp_mem_share(m, ROOT, SPACE);
+    for (size_t i = 0; i < sizeof t / sizeof *t && !e; i++) e = gsp_map(m, t[i].va, &t[i].s, 1, t[i].host);
+    for (int i = 0; i < 30; i++) apart[i].at = 0x500123000 + (u64)i * 0x2000, apart[i].size = 0x1000;
+    if (!e) e = gsp_map(m, 0x2200000000, apart, 30, 1);
+    if (!e) e = gsp_mem_attach(m, ROOT, DEV, SPACE);
+    CHECK(!e, "pages: 0x%lx, %s", e, gsp_why(g));
+    gsp_mem_close(m);
+}
 static int told(const char *dir, const char *log)
 {
     char why[256] = "";
@@ -104,7 +127,7 @@ static int told(const char *dir, const char *log)
     fake_log(f, log), fake_bus(f, &b);
     struct gsp *g = gsp_start(&b, dir, why);
     CHECK(g, "%s: %s", dir, why);
-    if (g) { objects(g); CHECK(!gsp_stop(g, why), "stop: %s", why); }
+    if (g) { objects(g); pages(g); CHECK(!gsp_stop(g, why), "stop: %s", why); }
     CHECK(!fake_get(f, "master"), "it may still reach memory");
     bad += fake_get(f, "bad");
     fake_del(f);
@@ -124,6 +147,11 @@ static const struct { const char *ours, *theirs, *why; int last; } apart[] = {
     {"register 0x8f2c04 = 0x360", "register 0x8f2c04 = 0x364", "", 0},
     {"register 0x110c00 = 0x0", 0, "the static information is asked for", 0},
     {"static info, 1656 bytes", 0, "", 0},
+    {"levels+0x10 = 0x100000000", "levels+0x10 = 0x1000000000", "the firmware's own addresses are elsewhere", 0},
+    {"levels+0x18 = 0x11fffffff", "levels+0x18 = 0x101fffffff", "", 0},
+    {"levels+0x20 = 0x4", "levels+0x20 = 0x3", "a level more than older cards have", 0},
+    {"register 0xb830b0 = 0x800000c3", "register 0xb830b0 = 0x80000043", "it is not waited for all engines", 0},
+    {"register 0xb830b0 = 0x800000c3", 0, "", 0},
     {"bus master off", 0, "it is left as it is", 1}
 };
 static char *line(FILE *f, char *t, int n)
@@ -152,7 +180,7 @@ static int compare(const char *ours, const char *theirs, int show)
         if (apart[i].theirs) line(g, b, sizeof b);
     }
     fclose(f), fclose(g);
-    if (!n && used != 12) printf("FAIL %d of the 12 known differences\n", used), n = 1; /* (each is there with either version) */
+    if (!n && used != 23) printf("FAIL %d of the 23 known differences\n", used), n = 1; /* (12 at the start, each there with either version; 3 levels; 8 changes of the tables) */
     if (same < 60) printf("FAIL only %d lines are the same\n", same), n = 1;
     if (!n) printf("ok t_gsp: %d lines as tinygrad's, %d known differences\n", same, used);
     return n;
@@ -301,6 +329,7 @@ int main(int argc, char **argv)
     int was = bad;
     hard(a, 0, 936, 0x230000), hard(b, 5, 928, 0x220000);
     printf("%s t_gsp: slow and scattered, messages of all sizes\n", bad > was ? "FAIL" : "ok"), was = bad;
+    bad += memory(a), was = bad;
     faults(a);
     printf("%s t_gsp: a card that fails\n", bad > was ? "FAIL" : "ok"), was = bad;
     files(a);

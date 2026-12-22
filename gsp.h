@@ -24,6 +24,8 @@ struct gsp_bus {
     gsp_u64 (*now)(void *at);                                     /* us */
     void (*say)(void *at, const char *line);                      /* what the card reports by itself; may be 0 */
     gsp_u64 bar[6];                                               /* where the CPU has the BARs */
+    volatile void *vram;                                          /* BAR1: the card's memory from its start, as far */
+    gsp_u64 vram_size;                                            /* as the CPU sees it; 0: not at all */
     unsigned domain, bus, dev, fn;
 };
 
@@ -47,6 +49,53 @@ const struct gsp_static *gsp_info(struct gsp *g);
 const char *gsp_chip(struct gsp *g);     /* "GB206" */
 const char *gsp_version(struct gsp *g);  /* the firmware's, "570.144" */
 gsp_u64 gsp_vram(struct gsp *g);         /* bytes */
+
+/* ---- memory (gsp_mem.c) ---- */
+/* The card's memory, an address space for its engines (57 bits; pages of 512 MB, 2 MB, 64 KB and 4 KB) with page tables
+   in the card's memory, and which addresses are free. One caller at a time. What fails says why with gsp_why, but is not
+   the end of the firmware, unless that no longer answers. */
+struct gsp_mem;
+enum { /* kinds */
+    GSP_VRAM,                                    /* the card's memory; in pieces, if it has to be */
+    GSP_VRAM_SEEN,                               /* in one piece, where the CPU sees it, too */
+    GSP_HOST,                                    /* the computer's */
+    GSP_WHOLE = 16                               /* | GSP_VRAM: in one piece */
+};
+struct gsp_seg { gsp_u64 at, size; };
+struct gsp_buf {
+    gsp_u64 va, size;                            /* the card's address of it; size as asked, up to whole pages */
+    void *cpu;                                   /* 0: the CPU does not see it */
+    int kind, nseg;
+    struct gsp_seg *seg;                         /* where it is, in the card's memory or as the card sees the computer's */
+};
+struct gsp_mem *gsp_mem_open(struct gsp *g);     /* 0: gsp_why */
+/* All of it is forgotten; the buffers were freed before, and nothing uses the address space any more: the firmware is told
+   (gsp_mem_detach), or stopped. */
+void gsp_mem_close(struct gsp_mem *m);
+/* at the address va, or at a free one if that is 0. Its content is what was there before. 0, or -1 */
+int gsp_mem_alloc(struct gsp_mem *m, gsp_u64 size, int kind, gsp_u64 va, struct gsp_buf *b);
+int gsp_mem_free(struct gsp_mem *m, struct gsp_buf *b); /* -1: the card may still use it, so it is still there */
+/* Addresses without memory: a free range (0: none), and back. */
+gsp_u64 gsp_va_take(struct gsp_mem *m, gsp_u64 size, gsp_u64 align);
+int gsp_va_give(struct gsp_mem *m, gsp_u64 va, gsp_u64 size);
+/* The pieces one after the other at va, which nothing is mapped at; and what was mapped by one or more such calls gone
+   again, from the card's own translations, too. host: the pieces are the computer's memory. 0, or -1 and nothing changed */
+int gsp_map(struct gsp_mem *m, gsp_u64 va, const struct gsp_seg *s, int n, int host);
+int gsp_unmap(struct gsp_mem *m, gsp_u64 va, gsp_u64 size);
+/* The address space for an object of FERMI_VASPACE_A: one that the firmware manages itself gets the tables above its own
+   part of the addresses (GSP_VA_ITS); one that is said to be somebody else's (IS_EXTERNALLY_OWNED) gets all. As rm_*. */
+#define GSP_VA_ITS 0x100000000ull                /* 4 GB, 512 MB of it: never ours */
+#define GSP_VA_ITS_SIZE 0x20000000ull
+long gsp_mem_share(struct gsp_mem *m, gsp_u32 client, gsp_u32 vaspace);
+long gsp_mem_attach(struct gsp_mem *m, gsp_u32 client, gsp_u32 device, gsp_u32 vaspace);
+long gsp_mem_detach(struct gsp_mem *m, gsp_u32 client, gsp_u32 device, gsp_u32 vaspace);
+/* bytes that are free; all that there are for us */
+void gsp_mem_left(struct gsp_mem *m, gsp_u64 *left, gsp_u64 *all);
+
+/* for gsp_mem.c */
+long gsp_rpc(struct gsp *g, gsp_u32 fn, void *p, gsp_u32 size);      /* 0, the firmware's status, or -1 */
+int gsp_say(struct gsp *g, int dead, const char *format, ...);       /* for gsp_why; -1 */
+const struct gsp_bus *gsp_bus(struct gsp *g);
 
 /* The card at a PCI address ("0000:01:00.0"), or the n-th NVIDIA GPU that vfio-pci has ("#0"), through VFIO: with an
    I/O MMU, or without (on micros always). 0, or -1 and why. */

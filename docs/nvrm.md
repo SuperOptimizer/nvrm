@@ -194,7 +194,7 @@ GB20x only (GeForce RTX 50), the only cards we have to try.
 | step | state |
 |---|---|
 | 1. start the firmware, exchange messages, stop it | written and tested against a card that is made up (`tests/fakecard.c`); **not yet run on a real one** |
-| 2. memory: page tables, VRAM and GPU addresses | to do |
+| 2. memory: page tables, VRAM and GPU addresses | the same: written and tested against the made-up card |
 | 3. channels: compute and copy, the vector-add smoke test | to do |
 | 4. on a real card | to do |
 | 5. the same API as `nvrm.h`, so that mcuda runs on it | to do |
@@ -205,6 +205,15 @@ security processor, is told where, and checks and starts NVIDIA's signed first p
 protected memory up and starts the resource manager; that sends some registers to be written and says that it is done.
 From then on objects and controls are messages, with the same classes and structures as through the kernel driver.
 
+**Memory** (`gsp_mem.c`). Nobody else keeps account of the card's memory or of its addresses, so this does. What is free
+at first is what the firmware does not say it keeps. The page tables are those of a GB20x: 57 bits in six levels, with
+pages of 512 MB, 2 MB, 64 KB and 4 KB, of which the largest that fits is taken. They are in the card's memory, near its start,
+where the CPU reaches them through BAR1 even if that is only 256 MB. A buffer is in the card's memory (in pieces, when it is
+fragmented), in the part of it that the CPU sees, or in the computer's. The card remembers translations, so after every
+change it is told to forget them, and that is waited for before memory or a table is used for something else. The firmware
+is told of the tables in two ways: an address space that it manages itself gets ours above its own 512 MB at 4 GB
+(`gsp_mem_share`), and one that is ours alone gets all (`gsp_mem_attach`).
+
 **Versions.** 570.144 (linux-firmware) and 570.190 (what tinygrad uses). They differ in one structure and one size (the
 table in `gsp.c`); another version is refused.
 
@@ -212,21 +221,25 @@ table in `gsp.c`); another version is refused.
 
     sh scripts/firmware.sh fw && build/nvgsp 0000:01:00.0 fw
 
-It should name the card, its memory and its engines, and say "stopped in order". Without an I/O MMU the bootloader and
+It should name the card, its memory and its engines, map memory of three kinds, and say "stopped in order". Without an I/O MMU the bootloader and
 the like have to be in one piece of memory: `sysctl vm.nr_hugepages=8` on Linux.
 
 **How it is checked.**
 - `make test`: `tests/t_gsp.c` against the made-up card, which follows every address that it is given and complains of
   what a card would trip over; slow answers, scattered memory, messages of all sizes, 25 ways for the card to fail and
-  12 for the firmware's files. What the card was told is compared line by line with what tinygrad's own code told the
+  12 for the firmware's files. For the memory (`tests/t_gsp_mem.c`) it walks the page tables as a card would, and remembers
+  each entry that it saw until it is told to forget: thousands of buffers are looked at before, while and after they
+  are there. What the card was told is compared line by line with what tinygrad's own code told the
   same made-up card (`tests/gsp_tinygrad.txt`). The differences are listed, with reasons, in `t_gsp.c`: we
-  do as NVIDIA's driver does there, and the card is kept from memory at the end.
-- `tests/gsp_check.sh`: every structure's size and fields against NVIDIA's headers (open-gpu-kernel-modules at both
+  do as NVIDIA's driver does there, and the card is kept from memory at the end. The page tables for the same mappings are
+  the same, entry by entry; tinygrad has no 64 KB pages, those are checked against NVIDIA's headers and the made-up card only.
+- `tests/gsp_check.sh`: every structure's size and fields, and the page tables' entries, against NVIDIA's headers (open-gpu-kernel-modules at both
   versions), and the comparison with tinygrad again, with NVIDIA's firmware too. It needs those sources.
-- `tests/t_vfio.c`: `gsp_vfio.c` with QEMU's teaching device, which does DMA: under Linux with and without an I/O MMU, and
+- `tests/t_vfio.c`: `gsp_vfio.c` with QEMU's teaching device, which does DMA, and
+  with a device that has memory behind BAR1: under Linux with and without an I/O MMU, and
   under micros.
 
-What only a real card can show: that the FSP accepts it, that a VFIO reset is enough after a program that died, and the
+What only a real card can show: that the FSP accepts it, that its engines find their way through the page tables (step 3), that a VFIO reset is enough after a program that died, and the
 times.
 
 ## 4. Plan: making it mcuda's back end (sm_80/86/89/120)

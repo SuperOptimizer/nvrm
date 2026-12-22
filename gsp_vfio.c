@@ -1,12 +1,13 @@
 /* gsp_vfio.c - a card that VFIO gives to the program, as a struct gsp_bus (gsp.h). Two ways:
-     with an I/O MMU (Linux, /dev/vfio/N): the card sees what is mapped for it, at addresses of our choice, one after
-     the other;
+     with an I/O MMU (Linux, /dev/vfio/N): the card sees what is mapped for it, at addresses of our choice: in one
+     piece, however scattered the memory is, and so that large pages of the card's fit;
      without (micros; or Linux with enable_unsafe_noiommu_mode, /dev/vfio/noiommu-N): the card sees memory as it is, and
      /proc/self/pagemap says where a page is. Several pages together are parts of one 2 MB page. micros uses those by
      itself; Linux has to be asked (vm.nr_hugepages).
    The numbers and layouts are those of linux/vfio.h, which not every C library comes with. */
 #define _GNU_SOURCE
 #include "gsp.h"
+#include "ranges.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -21,6 +22,11 @@
 
 typedef gsp_u32 u32;
 typedef gsp_u64 u64;
+/* From 4 GB on: below are addresses that some I/O MMUs keep for interrupts. 39 bits are what the smallest of them have. */
+#ifndef IOVA_LOW
+#define IOVA_LOW (4ull << 30)
+#endif
+#define IOVA_END (1ull << 39)
 enum {
     VFIO_SET_IOMMU = 0x3b66, VFIO_GROUP_STATUS, VFIO_GROUP_SET, VFIO_GROUP_UNSET, VFIO_GROUP_DEVICE, VFIO_INFO, VFIO_REGION,
     VFIO_RESET = 0x3b6f, VFIO_MAP_DMA = 0x3b71, VFIO_UNMAP_DMA,
@@ -31,11 +37,14 @@ struct vfio {
     volatile u32 *reg;
     size_t reg_size;
     off_t config;
-    u64 iova;       /* the next address that nothing is mapped at */
+    volatile void *vram;
+    size_t vram_size;
+    struct ranges iova; /* the addresses that nothing is mapped at */
     char *big;      /* a 2 MB page, how much of it is given out, and in how many pieces */
     size_t used;
     int pieces;
-    struct { void *p; u64 iova; } map[64]; /* what is mapped where */
+    struct mapped { void *p; u64 iova; } *map; /* what is mapped where */
+    int nmap, map_room;
 };
 
 static u32 bus_rd(void *at, u32 r)
@@ -138,15 +147,19 @@ static void *bus_dma(void *at, size_t n, int together, u64 *page, char *why)
         if (!where(v, p, n, page)) return p;
         snprintf(why, 256, "/proc/self/pagemap does not say where it is (it does to root)");
     } else {
-        struct { u32 argsz, flags; u64 vaddr, iova, size; } m = {sizeof m, 3 /* to read and write */, (uintptr_t)p, v->iova, n};
-        int k = 0;
-        while (k < 64 && v->map[k].p) k++;
+        struct { u32 argsz, flags; u64 vaddr, iova, size; } m = {sizeof m, 3 /* to read and write */, (uintptr_t)p, 0, n};
+        struct mapped *t = v->map;
+        if (v->nmap == v->map_room && (t = realloc(v->map, (size_t)(v->map_room + 64) * 2 * sizeof *t))) v->map = t, v->map_room = (v->map_room + 64) * 2;
+        m.iova = ranges_find(&v->iova, n, n >= BIG ? BIG : n >= 16 * PG ? 16 * PG : PG, IOVA_LOW, IOVA_END, 0);
         errno = ENOSPC;
-        if (k < 64 && !ioctl(v->box, VFIO_MAP_DMA, &m)) {
-            v->map[k].p = p, v->map[k].iova = v->iova;
-            for (size_t i = 0; i < n / PG; i++) page[i] = v->iova + i * PG;
-            v->iova += n;
-            return p;
+        if (t && m.iova != RANGES_NONE && !ranges_take(&v->iova, m.iova, n)) {
+            if (!ioctl(v->box, VFIO_MAP_DMA, &m)) {
+                t[v->nmap].p = p, t[v->nmap++].iova = m.iova;
+                for (size_t i = 0; i < n / PG; i++) page[i] = m.iova + i * PG;
+                return p;
+            }
+            int e = errno;
+            ranges_give(&v->iova, m.iova, n), errno = e;
         }
         snprintf(why, 256, "%s (is it more than ulimit -l allows?)", strerror(errno));
     }
@@ -161,10 +174,12 @@ static void bus_dma_free(void *at, void *p, size_t n)
         if (!--v->pieces) v->used = 0;
         return;
     }
-    for (int k = 0; k < 64; k++)
+    for (int k = v->nmap - 1; k >= 0; k--)
         if (v->map[k].p == p) {
             struct { u32 argsz, flags; u64 iova, size; } m = {sizeof m, 0, v->map[k].iova, n};
-            ioctl(v->box, VFIO_UNMAP_DMA, &m), v->map[k].p = 0;
+            if (!ioctl(v->box, VFIO_UNMAP_DMA, &m)) ranges_give(&v->iova, v->map[k].iova, n);
+            v->map[k] = v->map[--v->nmap];
+            break;
         }
     munmap(p, n);
 }
@@ -209,7 +224,8 @@ int gsp_vfio_open(struct gsp_bus *b, const char *addr, char *why)
     char path[128], to[256], a[16];
     struct vfio *v = calloc(1, sizeof *v);
     if (!v) return snprintf(why, 256, "no memory"), -1;
-    v->box = v->group = v->dev = v->pagemap = -1, v->iova = 4ull << 30;
+    v->box = v->group = v->dev = v->pagemap = -1;
+    if (ranges_give(&v->iova, IOVA_LOW, IOVA_END - IOVA_LOW)) return free(v), snprintf(why, 256, "no memory"), -1;
     errno = ENODEV;
     if (addr[0] != '#') snprintf(a, sizeof a, "%.15s", addr);
     else if (find((unsigned)atoi(addr + 1), a)) return give_up(v, why, "no NVIDIA GPU that vfio-pci has");
@@ -237,7 +253,14 @@ int gsp_vfio_open(struct gsp_bus *b, const char *addr, char *why)
     v->reg = mmap(0, r.size, PROT_READ | PROT_WRITE, MAP_SHARED, v->dev, (off_t)r.offset);
     if (v->reg == MAP_FAILED) return v->reg = 0, give_up(v, why, "its registers (BAR0)");
     madvise((void *)v->reg, v->reg_size, MADV_DONTFORK);
-    r.index = VFIO_CONFIG;
+    /* BAR1, the card's memory, or a part of it. Without it the firmware can still be started. */
+    r.argsz = sizeof r, r.index = 1, r.flags = 0, r.size = 0;
+    if (!ioctl(v->dev, VFIO_REGION, &r) && r.size >= PG && r.flags & 4 /* it can be mapped */) {
+        v->vram = mmap(0, r.size, PROT_READ | PROT_WRITE, MAP_SHARED, v->dev, (off_t)r.offset);
+        if (v->vram == MAP_FAILED) v->vram = 0;
+        else v->vram_size = r.size, madvise((void *)v->vram, r.size, MADV_DONTFORK);
+    }
+    r.argsz = sizeof r, r.index = VFIO_CONFIG;
     if (ioctl(v->dev, VFIO_REGION, &r)) return give_up(v, why, "its configuration space");
     v->config = (off_t)r.offset;
     if (bus_master(v, 0)) return give_up(v, why, "its command register"); /* (and the registers answer) */
@@ -249,6 +272,7 @@ int gsp_vfio_open(struct gsp_bus *b, const char *addr, char *why)
         if (fscanf(f, "%llx %llx %llx", &at, &last, &flags) == 3) b->bar[i] = at;
     }
     fclose(f);
+    b->vram = v->vram, b->vram_size = v->vram_size;
     b->rd = bus_rd, b->wr = bus_wr, b->cfg = bus_cfg, b->master = bus_master, b->reset = bus_reset;
     b->dma = bus_dma, b->dma_free = bus_dma_free, b->wait = bus_wait, b->now = bus_now;
     return 0;
@@ -260,10 +284,11 @@ void gsp_vfio_close(struct gsp_bus *b)
     if (!v) return;
     if (v->dev >= 0) bus_master(v, 0);
     if (v->reg) munmap((void *)v->reg, v->reg_size);
+    if (v->vram) munmap((void *)v->vram, v->vram_size);
     if (v->dev >= 0) close(v->dev);
     if (v->group >= 0) close(v->group);
     if (v->box >= 0) close(v->box);
     if (v->pagemap >= 0) close(v->pagemap);
     if (v->big) munmap(v->big, BIG);
-    free(v), b->at = 0, errno = saved;
+    free(v->iova.r), free(v->map), free(v), b->at = 0, errno = saved;
 }

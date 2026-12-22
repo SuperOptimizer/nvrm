@@ -77,6 +77,13 @@ static int fail(struct gsp *g, const char *f, ...)
     g->dead = 1;
     return -1;
 }
+int gsp_say(struct gsp *g, int dead, const char *f, ...)
+{
+    va_list a;
+    if (!g->dead) va_start(a, f), vsnprintf(g->why, sizeof g->why, f, a), va_end(a);
+    g->dead |= dead;
+    return -1;
+}
 /* polling with a limit: for (struct poll p = begin(g, us); !done; ) if (!more(g, &p)) return fail(...) */
 struct poll { u64 end; int last; };
 static struct poll begin(struct gsp *g, u64 us)
@@ -581,6 +588,8 @@ long gsp_rm_free(struct gsp *g, u32 client, u32 parent, u32 object)
     long r = call(g, RPC_FREE, &f, sizeof f, 0, 0);
     return r ? r : (long)f.status;
 }
+long gsp_rpc(struct gsp *g, u32 fn, void *p, u32 size) { return call(g, fn, p, size, 0, 0); }
+const struct gsp_bus *gsp_bus(struct gsp *g) { return &g->b; }
 int gsp_poll(struct gsp *g)
 {
     int k;

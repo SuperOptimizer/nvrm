@@ -1,4 +1,5 @@
-/* gsptool.c - nvgsp: starts a card's firmware through VFIO, says what the card says of itself, and stops it again
+/* gsptool.c - nvgsp: starts a card's firmware through VFIO, says what the card says of itself, makes page tables, and stops it
+   again
    (gsp.h; docs/nvrm.md, "Without the kernel driver").
      nvgsp [CARD [DIR]]   CARD: a PCI address, or #N, the N-th NVIDIA GPU that vfio-pci has (default #0)
                           DIR: the firmware (default: NVRM_FW, or /lib/firmware/nvidia); scripts/firmware.sh gets it */
@@ -7,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { CLIENT = 0xc1e00004, DEVICE = 0xcf000001, SUBDEVICE = 0xcf000002 };
+enum { CLIENT = 0xc1e00004, DEVICE = 0xcf000001, SUBDEVICE = 0xcf000002, ITS_SPACE = 0xcf000003, OUR_SPACE = 0xcf000004 };
 
 static void say(void *at, const char *line) { (void)at, printf("card: %s\n", line); }
 
@@ -33,6 +34,40 @@ static int engines(struct gsp *g)
     return e != 0;
 }
 
+/* Page tables, buffers of each kind, and the firmware told of both kinds of address space. That the card's engines find
+   the way through the tables can only be seen when there are channels. */
+static int memory(struct gsp *g, const struct gsp_bus *bus)
+{
+    static const struct { const char *name; gsp_u64 size; int kind; } t[] = {
+        {"its own", 1ull << 30, GSP_VRAM}, {"what the CPU sees", 3 << 20, GSP_VRAM_SEEN}, {"the computer's", 9 << 20, GSP_HOST}
+    };
+    gsp_u32 its[12] = {0}, our[12] = {0, 1 << 3 | 1 << 6 /* somebody else's; pages may be missing */}; /* NV_VASPACE_ALLOCATION_PARAMETERS */
+    struct gsp_buf b[3];
+    struct gsp_mem *m = gsp_mem_open(g);
+    gsp_u64 left, all, at = bus->now(bus->at);
+    int n = 0, bad = 0;
+    const char *what = "page tables";
+    long e = m ? 0 : -1;
+    if (m) gsp_mem_left(m, &left, &all), printf("for us: %llu MB, %llu MB of the memory seen by the CPU\n", all >> 20, bus->vram_size >> 20);
+    for (; n < 3 && !e; n++) if ((e = gsp_mem_alloc(m, t[n].size, t[n].kind, 0, &b[n]))) { what = t[n].name; break; }
+    for (int i = 1; i < n; i++) { /* (is it there?) */
+        volatile unsigned *p = b[i].cpu;
+        for (unsigned k = 0; k < b[i].size / 4; k += 1021) p[k] = k * 2654435761u + (unsigned)i;
+        for (unsigned k = 0; k < b[i].size / 4; k += 1021) bad += p[k] != k * 2654435761u + (unsigned)i;
+    }
+    if (!e) what = "the firmware's address space", e = gsp_rm_alloc(g, CLIENT, DEVICE, ITS_SPACE, 0x90f1, its, sizeof its);
+    if (!e) e = gsp_mem_share(m, CLIENT, ITS_SPACE);
+    if (!e) what = "ours", e = gsp_rm_alloc(g, CLIENT, DEVICE, OUR_SPACE, 0x90f1, our, sizeof our);
+    if (!e) e = gsp_mem_attach(m, CLIENT, DEVICE, OUR_SPACE);
+    if (!e) e = gsp_mem_detach(m, CLIENT, DEVICE, OUR_SPACE);
+    while (n-- > 0) if (gsp_mem_free(m, &b[n]) && !e) what = "free", e = -1;
+    if (!e) printf("memory of three kinds mapped, two address spaces: %llu us%s\n", bus->now(bus->at) - at, bad ? "; BUT it does not keep what is written" : "");
+    else if (e == -1) printf("nvgsp: %s: %s\n", what, gsp_why(g));
+    else printf("nvgsp: %s: the firmware refuses: status 0x%lx\n", what, e);
+    /* (m stays: the firmware has some of its tables until it is stopped) */
+    return e || bad;
+}
+
 int main(int argc, char **argv)
 {
     const char *card = argc > 1 ? argv[1] : "#0", *dir = argc > 2 ? argv[2] : getenv("NVRM_FW");
@@ -53,7 +88,7 @@ int main(int argc, char **argv)
         const struct gsp_fb_region *r = &s->region[i];
         printf("  %012llx-%012llx%s\n", r->base, r->limit, r->reserved ? " (not to be used)" : "");
     }
-    bad |= engines(g);
+    bad |= engines(g) || memory(g, &b);
     if (gsp_stop(g, why)) fprintf(stderr, "nvgsp: %s\n", why), bad = 1;
     else printf("stopped in order\n");
     gsp_vfio_close(&b);
