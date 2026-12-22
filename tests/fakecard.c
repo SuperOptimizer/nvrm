@@ -16,6 +16,7 @@ typedef gsp_u64 u64;
 enum { PG = 4096, N = 1 << 17, FIRST = 0x500000 /* the first page's number: beyond 4 GB */, SLOTS = 63, OUT = 4096, KNOW = 1 << 18 };
 
 struct rec { u32 fn, result, n; u8 *p; };
+struct chan;
 struct fake {
     u32 mb, fault, running, slow, late, scatter, dev;
     int bad, resets, master, up, nobj;
@@ -41,7 +42,7 @@ struct fake {
     u32 fn, have;
     struct rec out[OUT];
     u32 oh, ot;
-    struct { u32 client, handle, parent, cls; } obj[64];
+    struct { u32 client, handle, parent, cls, flags; } obj[64];
     u32 seqreg[4];
     /* the memory, and the page tables in it: where the first is; the entry that is the firmware's own; and which entries
        the card remembers, by where they are */
@@ -49,6 +50,13 @@ struct fake {
     u32 window, regions;
     int full, npages;
     u64 root, own, own_at, know_at[KNOW], know[KNOW];
+    /* the channels (fakechan.h): the buffers that all of them have, the code of the program it knows, what was done */
+    struct chan *ch;
+    int golden, dry, dry_mb, strict, calls, many, stops, launches, copies, waits, bells;
+    u32 root_of;
+    u64 common[12];
+    const void *code;
+    size_t mapped;
     int rooted, nknow, busy, forgot; /* (rooted: it was told of tables; the first may be at 0) */
 };
 
@@ -265,7 +273,7 @@ int fake_tables(struct fake *f)
 }
 void *fake_window(struct fake *f)
 {
-    size_t n = (size_t)f->window << 20;
+    size_t n = f->mapped = (size_t)f->mb << 20; /* (all of it: the engines see it) */
     if (f->vram) return f->vram;
     if ((f->vram = mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)) == MAP_FAILED) perror("the card's memory"), exit(2);
     memset(f->vram, 0xa5, n < 16 << 20 ? n : 16 << 20); /* (what somebody left there) */
@@ -285,7 +293,7 @@ static u32 share(struct fake *f, struct gsp_levels *p)
         u64 e = *entry(f, t + 8 * (p->first >> level[i].shift & (u64)(level[i].n - 1)));
         if (i < 3) t = table(f, e);
         else if (e) complain(f, "the firmware's part of the addresses is not free");
-        else f->own_at = t + 8 * (p->first >> 29 & 511), *entry(f, f->own_at) = f->own = ((u64)(f->mb - 200) << 20) | 0x12;
+        else f->root = f->rooted ? f->root : p->level[0].at, f->own_at = t + 8 * (p->first >> 29 & 511), *entry(f, f->own_at) = f->own = ((u64)(f->mb - 200) << 20) | 0x12;
     }
     return 0;
 }
@@ -339,6 +347,7 @@ static int find(struct fake *f, u32 client, u32 handle)
         if (f->obj[i].client == client && f->obj[i].handle == handle) return i;
     return -1;
 }
+#include "fakechan.h"
 static void answer(struct fake *f)
 {
     u8 *m = MSG;
@@ -354,34 +363,36 @@ static void answer(struct fake *f)
     if (f->fn == RPC_ALLOC) {
         struct gsp_alloc *a = (struct gsp_alloc *)m;
         note(f, "alloc client 0x%x parent 0x%x object 0x%x class 0x%x flags 0x%x, %u bytes", a->client, a->parent, a->object, a->cls, a->flags, a->size);
-        snprintf(t, sizeof t, "class 0x%x", a->cls), words(f, t, a + 1, a->size, 0);
+        if (a->cls != 0xca6f) snprintf(t, sizeof t, "class 0x%x", a->cls), words(f, t, a + 1, a->size, 0);
         if (a->cls && find(f, a->client, a->parent) < 0) a->status = 0x57; /* object not found */
-        else if (f->nobj < 64) f->obj[f->nobj].cls = a->cls, f->obj[f->nobj].client = a->client, f->obj[f->nobj].parent = a->parent, f->obj[f->nobj++].handle = a->cls ? a->object : a->client;
+        else if (a->cls && (a->status = new_object(f, a))) {}
+        else if (f->nobj < 64) f->obj[f->nobj].cls = a->cls, f->obj[f->nobj].flags = a->cls == 0x90f1 ? ((struct gsp_vaspace *)(a + 1))->flags : 0, f->obj[f->nobj].client = a->client, f->obj[f->nobj].parent = a->parent, f->obj[f->nobj++].handle = a->cls ? a->object : a->client;
     } else if (f->fn == RPC_CONTROL) {
         struct gsp_control *c = (struct gsp_control *)m;
         u32 *p = (u32 *)(c + 1);
         note(f, "control client 0x%x object 0x%x cmd 0x%x flags 0x%x, %u bytes", c->client, c->object, c->cmd, c->flags, c->size);
         snprintf(t, sizeof t, "cmd 0x%x", c->cmd);
-        if (c->cmd != GSP_COPY_SERVER_RESERVED_PDES) words(f, t, p, c->size < 4000 ? c->size : 4000, 0);
+        if (c->cmd != GSP_COPY_SERVER_RESERVED_PDES && c->cmd != GSP_PROMOTE_CTX) words(f, t, p, c->size < 4000 ? c->size : 4000, 0);
         int o = find(f, c->client, c->object);
+        long k = o < 0 ? 0 : channels_control(f, c, f->obj[o].cls);
         if (o < 0) c->status = 0x57;
+        else if (k >= 0) c->status = (u32)k;
         else if (c->cmd == GSP_COPY_SERVER_RESERVED_PDES && f->obj[o].cls == 0x90f1 && c->size == sizeof(struct gsp_levels)) c->status = share(f, (struct gsp_levels *)p);
         else if (c->cmd == GSP_UNSET_PAGE_DIRECTORY && f->obj[o].cls == 0x80 && c->size == sizeof(struct gsp_unset_dir)) {
             int v = find(f, c->client, p[0]);
             if (v < 0 || f->obj[v].cls != 0x90f1 || p[1] != 1 || !f->rooted) c->status = 0x40; /* not a state for that */
             else f->rooted = 0;
+            for (int i = 0; i < CHANNELS; i++) if (f->ch[i].used && f->ch[i].group && f->ch[i].client == c->client) c->status = 0x40, f->rooted = 1;
         }
-        else if (c->cmd == 0x20801112 && c->size == 3212) { /* FIFO_GET_DEVICE_INFO_TABLE: two engines of 100 bytes */
-            p[1] = 2;
-            for (u32 i = 0; i < 2; i++) p[3 + 25 * i + 2] = i + 1, p[3 + 25 * i + 3] = 7 * i, strcpy((char *)(p + 3 + 25 * i) + 84, i ? "copy" : "graphics");
-        } else if (c->cmd == 0x2080fffe) for (u32 i = 0; i < c->size; i++) ((u8 *)p)[i] = (u8)(((u8 *)p)[i] + 1);
+        else if (c->cmd == 0x2080fffe) for (u32 i = 0; i < c->size; i++) ((u8 *)p)[i] = (u8)(((u8 *)p)[i] + 1);
         else c->status = 0x56; /* not supported */
     } else if (f->fn == RPC_FREE) {
         struct gsp_free *r = (struct gsp_free *)m;
         int i = find(f, r->client, r->object);
         note(f, "free client 0x%x parent 0x%x object 0x%x", r->client, r->parent, r->object);
         if (i < 0) r->status = 0x57;
-        else f->obj[i] = f->obj[--f->nobj];
+        else gone(f, r->client, r->object);
+        if (f->calls) fake_log(f, 0);
     } else if (f->fn == RPC_STATIC_INFO) {
         struct gsp_static *s = (struct gsp_static *)m;
         note(f, "static info, %u bytes", f->have);
@@ -396,7 +407,7 @@ static void answer(struct fake *f)
         if (v < 0 || o < 0 || f->obj[v].cls != 0x90f1 || f->obj[o].cls != 0x80) result = 0x57;
         else if (d->entries != 2 || d->flags != 8 || d->pasid != ~0u || d->pasid2 != ~0u || d->subdevice != 1 || d->channel || d->pad || d->at % PG) result = 0x1f;
         else if (f->rooted) result = 0x40;
-        else f->rooted = 1, f->root = d->at, fake_tables(f);
+        else f->rooted = 1, f->root_of = d->client, f->root = d->at, fake_tables(f);
     } else if (f->fn == RPC_UNLOADING) {
         words(f, "unload", m, f->have, 0);
         if (f->fault == FAKE_NO_UNLOAD) return;
@@ -605,7 +616,7 @@ u32 fake_rd(struct fake *f, u32 r)
 void fake_wr(struct fake *f, u32 r, u32 v)
 {
     f->us++;
-    if (r != 0x8f2ac4) note(f, "register 0x%x = 0x%x", r, v);
+    if (r != 0x8f2ac4 && !f->calls) note(f, "register 0x%x = 0x%x", r, v);
     switch (r) {
     case 0x110c00: if (!f->late) commands(f, SLOTS); if (!f->late) while (go(f)) {} return;
     case 0x8f2ac0: f->ememc = v; return;
@@ -616,6 +627,7 @@ void fake_wr(struct fake *f, u32 r, u32 v)
     case 0x8f2c04: f->qtail = v; return;
     case 0x8f2c00: f->qhead = v, packet(f); if (!f->late) while (go(f)) {} return;
     case 0x8f2c84: f->mtail = v; return;
+    case GSP_DOORBELL: doorbell(f, v); if (!f->late) while (go(f)) {} return;
     case 0x1704: case 0xb80f60: if (v) complain(f, "BAR1 is not to be mapped"); return;
     case 0x9000: f->seqreg[0] = v; return;
     case GSP_MMU_INVALIDATE: /* all addresses, all address spaces, what was written before it has arrived; and go */
@@ -645,7 +657,7 @@ int fake_reset(struct fake *f)
     if (f->fault == FAKE_NO_RESET) return -1;
     note(f, "reset");
     f->resets++, f->wpr2 = f->fault == FAKE_STUCK, f->up = f->locked = f->halted = 0, f->looks = f->slow ? 5 : 0;
-    f->qhead = f->qtail = f->mhead = f->mtail = 0, f->nobj = 0, f->rooted = 0, f->own_at = 1 /* none */, forget(f), f->forgot = 0;
+    f->qhead = f->qtail = f->mhead = f->mtail = 0, f->nobj = 0, f->rooted = 0, f->golden = 0, memset(f->common, 0, sizeof f->common), memset(f->ch, 0, CHANNELS * sizeof *f->ch), f->own_at = 1 /* none */, forget(f), f->forgot = 0;
     return 0;
 }
 
@@ -660,7 +672,7 @@ static void bus_wait(void *at, unsigned us)
 {
     struct fake *f = at;
     f->us += us;
-    if (f->master) commands(f, 1), go(f);
+    if (f->master) work(f), commands(f, 1), go(f);
 }
 static u64 bus_now(void *at) { return ((struct fake *)at)->us; }
 static void bus_say(void *at, const char *t) { snprintf(((struct fake *)at)->said, sizeof ((struct fake *)at)->said, "%s", t); }
@@ -691,21 +703,26 @@ void fake_set(struct fake *f, const char *name, unsigned v)
     else if (!strcmp(name, "regions")) f->regions = v;
     else if (!strcmp(name, "full")) f->full = v ? f->npages + (int)v - 1 : 0;
     else if (!strcmp(name, "forgetting")) f->busy = v ? 3 : 0;
+    else if (!strcmp(name, "dry")) f->dry = (int)v;
+    else if (!strcmp(name, "many")) f->many = (int)v;
+    else if (!strcmp(name, "calls")) f->calls = (int)v, f->strict = 0;
     else complain(f, "no setting %s", name);
 }
 int fake_get(struct fake *f, const char *name)
 {
-    return !strcmp(name, "bad") ? f->bad : !strcmp(name, "resets") ? f->resets : !strcmp(name, "master") ? f->master : !strcmp(name, "up") ? f->up && !f->halted : !strcmp(name, "objects") ? f->nobj : !strcmp(name, "forgot") ? f->forgot : !strcmp(name, "root") ? f->rooted : !strcmp(name, "system") ? (int)f->system : !strcmp(name, "small_heap") ? (int)f->small_heap : -1;
+    return !strcmp(name, "bad") ? f->bad : !strcmp(name, "resets") ? f->resets : !strcmp(name, "master") ? f->master : !strcmp(name, "up") ? f->up && !f->halted : !strcmp(name, "objects") ? f->nobj : !strcmp(name, "forgot") ? f->forgot : !strcmp(name, "root") ? f->rooted : !strcmp(name, "system") ? (int)f->system : !strcmp(name, "small_heap") ? (int)f->small_heap
+         : !strcmp(name, "stops") ? f->stops : !strcmp(name, "launches") ? f->launches : !strcmp(name, "copies") ? f->copies : !strcmp(name, "waits") ? f->waits : !strcmp(name, "dry_mb") ? f->dry_mb : !strcmp(name, "bells") ? f->bells : !strcmp(name, "golden") ? f->golden : -1;
 }
+void fake_code(struct fake *f, const void *code) { f->code = code; }
 struct fake *fake_new(void)
 {
     struct fake *f = calloc(1, sizeof *f);
-    if (f) f->mb = 32768, f->window = 256, f->own_at = 1;
+    if (f) f->mb = 32768, f->window = 256, f->own_at = 1, f->strict = 1, f->ch = calloc(CHANNELS, sizeof *f->ch);
     return f;
 }
 void fake_del(struct fake *f)
 {
     for (; f->oh != f->ot; f->oh++) free(f->out[f->oh % OUT].p);
-    if (f->vram) munmap(f->vram, (size_t)f->window << 20);
-    fake_log(f, 0), free(f);
+    if (f->vram) munmap(f->vram, f->mapped);
+    fake_log(f, 0), free(f->ch), free(f);
 }

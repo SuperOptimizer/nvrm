@@ -1,8 +1,8 @@
-# tests/gsp_tinygrad.py TINYGRAD LIBFAKECARD FIRMWARE-DIR LOG: tinygrad's own start of a GB20x (tinygrad/runtime/support/nv)
+# tests/gsp_tinygrad.py TINYGRAD LIBFAKECARD FIRMWARE-DIR LOG [golden]: tinygrad's own start of a GB20x (tinygrad/runtime/support/nv)
 # on the card of tests/fakecard.c, with the firmware in a directory; what the card was told goes to LOG, for
 # `t_gsp compare`. tests/gsp_compare.sh runs it.
 import ctypes, pathlib, sys
-grad, lib, fw, log = sys.argv[1:]
+grad, lib, fw, log, *what = sys.argv[1:]
 sys.path.insert(0, grad)
 from tinygrad.runtime.support.memory import AddrSpace, MMIOInterface
 from tinygrad.runtime.support.nv import ip
@@ -18,8 +18,8 @@ c.fake_master.argtypes, c.fake_reset.argtypes = [P, ctypes.c_int], [P]
 c.fake_dma.argtypes = [P, ctypes.c_size_t, ctypes.c_int, ctypes.POINTER(ctypes.c_uint64)]
 c.fake_window.argtypes = [P]
 c.fake_get.argtypes, c.fake_log.argtypes = [P, ctypes.c_char_p], [P, ctypes.c_char_p]
+c.fake_set.argtypes = [P, ctypes.c_char_p, U]
 card = c.fake_new()
-c.fake_log(card, log.encode())
 
 class Regs:
     nbytes = 16 << 20
@@ -64,8 +64,15 @@ def objects(self): # the first of what init_golden_image does; the rest is about
         mm.map_range(va, size, [(at, size)], aspace=AddrSpace.SYS if host else AddrSpace.PHYS, uncached=bool(host))
     mm.map_range(0x2200000000, 30 * 0x1000, [(0x500123000 + i * 0x2000, 0x1000) for i in range(30)], aspace=AddrSpace.SYS, snooped=True, uncached=True)
     self.rpc_set_page_directory(device=dev, hVASpace=space, pdir_paddr=mm.root_page_table.paddr)
-ip.NV_GSP.init_golden_image = objects
+def golden(self): # tinygrad's own, with the GB20x's own class of channels (it takes the GB10x's, which is there, too)
+    self.gpfifo_class = nv_gpu.BLACKWELL_CHANNEL_GPFIFO_B
+    c.fake_set(card, b"calls", 1), c.fake_log(card, log.encode())
+    theirs(self)
+    c.fake_log(card, None)
+theirs = ip.NV_GSP.init_golden_image
 
+ip.NV_GSP.init_golden_image = golden if what else objects
+if not what: c.fake_log(card, log.encode())
 NVDev(Card()).fini()
 c.fake_log(card, None)
 sys.exit(c.fake_get(card, b"bad") != 0)

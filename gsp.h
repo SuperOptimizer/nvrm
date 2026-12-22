@@ -92,7 +92,31 @@ long gsp_mem_detach(struct gsp_mem *m, gsp_u32 client, gsp_u32 device, gsp_u32 v
 /* bytes that are free; all that there are for us */
 void gsp_mem_left(struct gsp_mem *m, gsp_u64 *left, gsp_u64 *all);
 
-/* for gsp_mem.c */
+/* ---- work (gsp_chan.c) ---- */
+/* The card made ready for work: an address space (gsp_gpu_mem), and in it a queue for kernels and one for copies. What is
+   given to them is done in that order, and later: gsp_wait. One caller at a time. 0: gsp_why. */
+struct gsp_gpu;
+struct gsp_gpu *gsp_open(struct gsp *g);
+struct gsp_mem *gsp_gpu_mem(struct gsp_gpu *u);
+/* All of it gone again; other buffers of gsp_gpu_mem were freed before. -1: the firmware does not do it, so the card may
+   still use the memory: it stays, and the card should be stopped. */
+int gsp_shut(struct gsp_gpu *u);
+int gsp_copy(struct gsp_gpu *u, gsp_u64 to, gsp_u64 from, gsp_u64 size); /* the card's addresses; 0, or -1 */
+struct gsp_launch {
+    gsp_u64 code;                                /* where the program is: a multiple of 128; the 4 KB behind it are there, too */
+    gsp_u32 code_size, regs, barriers;           /* its registers a thread, and barriers (0: it has none) */
+    gsp_u32 shared;                              /* bytes of shared memory a block */
+    gsp_u32 grid[3], block[3];                   /* blocks, threads a block */
+    const void *params; gsp_u32 nparams;         /* bytes, as they are in the constant bank from 0x380 on */
+};
+/* A kernel without a stack frame to speak of (448 bytes a thread) and without constants of its own. 0, or -1 */
+int gsp_launch(struct gsp_gpu *u, const struct gsp_launch *l);
+/* until all is done, at most so long. 0; or -1: it is not, or an error stopped the queues, and that is the end of them */
+int gsp_wait(struct gsp_gpu *u, gsp_u64 us);
+/* an error of a channel that the firmware has told us of: the first; 0: none */
+const struct gsp_rc *gsp_stopped(struct gsp *g);
+
+/* for gsp_mem.c and gsp_chan.c */
 long gsp_rpc(struct gsp *g, gsp_u32 fn, void *p, gsp_u32 size);      /* 0, the firmware's status, or -1 */
 int gsp_say(struct gsp *g, int dead, const char *format, ...);       /* for gsp_why; -1 */
 const struct gsp_bus *gsp_bus(struct gsp *g);

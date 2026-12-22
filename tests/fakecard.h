@@ -7,7 +7,8 @@ enum { /* what is wrong with it */
     FAKE_FINE, FAKE_DEAD, FAKE_OTHER_CHIP, FAKE_NO_BOOT, FAKE_NO_RESET, FAKE_STUCK, FAKE_FSP_BUSY, FAKE_FSP_SILENT, FAKE_FSP_REFUSES,
     FAKE_FSP_ODD, FAKE_FMC_ERROR, FAKE_LOCKED, FAKE_NO_QUEUE, FAKE_ODD_QUEUE, FAKE_NO_DONE, FAKE_DONE_BAD, FAKE_BAD_SUM, FAKE_BAD_SEQ,
     FAKE_BAD_LIST, FAKE_FALCON_STEP, FAKE_NEVER_READS, FAKE_CALL_SILENT, FAKE_NO_UNLOAD, FAKE_NO_HALT,
-    FAKE_BAD_COUNT, FAKE_NO_INFO, FAKE_NO_FORGET, FAKE_ODD_REGIONS, FAKE_KINDS
+    FAKE_BAD_COUNT, FAKE_NO_INFO, FAKE_NO_FORGET, FAKE_ODD_REGIONS,
+    FAKE_NO_GOLDEN, FAKE_NO_STATE, FAKE_NO_CHANNEL, FAKE_HANGS, FAKE_KINDS
 };
 struct fake;
 struct fake *fake_new(void);
@@ -15,9 +16,12 @@ void fake_del(struct fake *f);
 /* settings by name: vram (MB), fault, running (somebody's firmware is in it already, and it may reach memory), slow (it takes a few looks for
    everything), late (messages are read and come one by one, with others before them), scatter (pages all over the memory), dev,
    window (MB: how much of its memory the CPU sees), regions (its memory is not all for us), full (so many more pages of the
-   computer's, and then none), forgetting (somebody has just told it to forget) */
+   computer's, and then none), forgetting (somebody has just told it to forget), many (engines: more than one list), dry (copies are only counted: dry_mb), calls (the
+   log has only messages, and ends with the first object that is freed) */
 void fake_set(struct fake *f, const char *name, unsigned v);
-int fake_get(struct fake *f, const char *name); /* bad: complaints; forgot: how often its translations; root: it has page tables; resets, master, up, objects; system, small_heap: as it was told */
+int fake_get(struct fake *f, const char *name); /* bad: complaints; forgot: how often its translations; root: it has page tables; resets, master, up, objects; system, small_heap: as it was told;
+   golden: there is a golden image; launches, copies, bells (of the door), waits (of one queue for the other), stops: of the channels */
+void fake_code(struct fake *f, const void *code); /* 384 bytes: the program that it knows (0: it does not look) */
 void fake_log(struct fake *f, const char *path); /* what it is told goes there: addresses as what is there */
 void fake_bus(struct fake *f, struct gsp_bus *b);
 

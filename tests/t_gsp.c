@@ -3,9 +3,10 @@
      t_gsp                     everything below, with made-up firmware
      t_gsp firmware DIR [VER]  only makes that firmware
      t_gsp log DIR             what the card was told by gsp.c, with the firmware in DIR (NVIDIA's own, too)
+     t_gsp golden DIR          only what its firmware was told by gsp_chan.c, until there is a golden image
      t_gsp compare OURS THEIRS two such logs, the second one tinygrad's (tests/gsp_tinygrad.py): the only differences may
                                be the ones listed here
-   tests/gsp_tinygrad.txt is tinygrad's with the made-up firmware. */
+   tests/gsp_tinygrad.txt and gsp_golden.txt are tinygrad's with the made-up firmware. */
 #include "fakecard.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -20,7 +21,7 @@ typedef gsp_u64 u64;
 static int bad;
 #define CHECK(c, ...) do { if (!(c)) printf("FAIL %s:%d: ", __FILE__, __LINE__), printf(__VA_ARGS__), printf("\n"), bad++; } while (0)
 enum { ROOT = 0xc1e00004, DEV = 0xcf000001, SUB = 0xcf000002, SPACE = 0xcf000003 };
-int memory(const char *dir);
+int memory(const char *dir), channels(const char *dir), told_golden(const char *dir, const char *log);
 
 /* ---- made-up firmware ---- */
 static void noise(u8 *p, size_t n, u32 seed) { for (size_t i = 0; i < n; i++) seed = seed * 1103515245 + 12345, p[i] = (u8)(seed >> 16); }
@@ -94,7 +95,7 @@ static int objects(struct gsp *g)
     memset(info, 0, sizeof info);
     if (!e) e = gsp_rm_control(g, ROOT, SUB, 0x20801112, info, sizeof info);
     CHECK(!e, "objects: 0x%lx, %s", e, gsp_why(g));
-    CHECK(info[1] == 2 && !strcmp((char *)(info + 3) + 84, "graphics"), "the engines: %u", info[1]);
+    CHECK(info[1] == 2 && !strcmp((char *)(info + 28) + 84, "graphics"), "the engines: %u", info[1]);
     return e != 0;
 }
 /* The firmware's address space, and pages of all sizes that tinygrad knows (not 64 KB), in the card's memory and the
@@ -134,7 +135,7 @@ static int told(const char *dir, const char *log)
     return bad;
 }
 /* Where we do as NVIDIA's own driver does and tinygrad does not; and at the end the card is kept from memory. 0: a line that only one of the two has. */
-static const struct { const char *ours, *theirs, *why; int last; } apart[] = {
+static const struct { const char *ours, *theirs, *why; int golden; } apart[] = {
     {"system info, 936 bytes", "system info, 928 bytes", "it takes 570.144's layout for 570.190 (with 570.144 they are the same)", 0},
     {"system+0x398 = 0x1000", 0, "hostPageSize", 0},
     {"wpr+0x68 = 0x220000", "wpr+0x68 = 0x230000", "nonWprHeapSize (570.144's; in 570.190 they are the same)", 0},
@@ -152,7 +153,19 @@ static const struct { const char *ours, *theirs, *why; int last; } apart[] = {
     {"levels+0x20 = 0x4", "levels+0x20 = 0x3", "a level more than older cards have", 0},
     {"register 0xb830b0 = 0x800000c3", "register 0xb830b0 = 0x80000043", "it is not waited for all engines", 0},
     {"register 0xb830b0 = 0x800000c3", 0, "", 0},
-    {"bus master off", 0, "it is left as it is", 1}
+    {"bus master off", 0, "it is left as it is", 0},
+    /* the golden image */
+    {"levels+0x10 = 0x100000000", "levels+0x10 = 0x1000000000", "the firmware's own addresses are elsewhere", 1},
+    {"levels+0x18 = 0x11fffffff", "levels+0x18 = 0x101fffffff", "", 1},
+    {"levels+0x20 = 0x4", "levels+0x20 = 0x3", "a level more than older cards have", 1},
+    {"alloc client 0xc1e00004 parent 0x0 object 0xc1e00004 class 0x0 flags 0x0, 120 bytes", "alloc client 0xc1e00004 parent 0x0 object 0xcf000000 class 0x0 flags 0x0, 120 bytes", "a client's number is its own", 1},
+    {"control client 0xc1e00004 object 0xcf000002 cmd 0x20800a2a flags 0x0, 3712 bytes", 0, "how much state there is, is asked for first", 1},
+    {"control client 0xc1e00004 object 0xcf000002 cmd 0x20800a32 flags 0x0, 1664 bytes", 0, "", 1},
+    {"control client 0xc1e00004 object 0xcf000002 cmd 0x20802a08 flags 0x0, 4 bytes", 0, "its 0x5000 is written down", 1},
+    {"channel+0xb0 = 0x200", "channel+0xb0 = 0x20", "all of USERD", 1},
+    {"channel+0xf0 = 0x1600000000", "channel+0xf0 = 0x1a00000000", "that there is no notifier for errors is said so", 1},
+    {0, "control client 0xc1e00004 object 0xcf000002 cmd 0x20800a32 flags 0x0, 1664 bytes", "", 1},
+    {"free client 0xc1e00004 parent 0x0 object 0xc1e00004", 0, "the image is there: the channel goes, as NVIDIA's own does", 1}
 };
 static char *line(FILE *f, char *t, int n)
 {
@@ -163,26 +176,28 @@ static char *line(FILE *f, char *t, int n)
 static int compare(const char *ours, const char *theirs, int show)
 {
     char a[600], b[600];
-    int n = 0, used = 0, same = 0;
+    int n = 0, used = 0, same = 0, golden = 0;
     FILE *f = fopen(ours, "r"), *g = fopen(theirs, "r");
     if (!f || !g) return printf("FAIL cannot read %s and %s\n", ours, theirs), 1;
-    line(f, a, sizeof a), line(g, b, sizeof b);
+    line(f, a, sizeof a), line(g, b, sizeof b), golden = !strncmp(b, "alloc ", 6);
     while (strcmp(a, "(the end)") || strcmp(b, "(the end)")) {
         size_t i = 0;
         if (!strcmp(a, b)) { same++, line(f, a, sizeof a), line(g, b, sizeof b); continue; }
-        while (i < sizeof apart / sizeof *apart && (strcmp(a, apart[i].ours) || (apart[i].theirs && strcmp(b, apart[i].theirs)))) i++;
+        while (i < sizeof apart / sizeof *apart && (apart[i].golden != golden || (apart[i].ours && strcmp(a, apart[i].ours)) || (apart[i].theirs && strcmp(b, apart[i].theirs)))) i++;
         if (i == sizeof apart / sizeof *apart) {
             printf("FAIL after %d lines of %s:\n   ours     %s\n   tinygrad %s\n", same, theirs, a, b), n = 1;
             break;
         }
-        if (show && apart[i].why[0]) printf("   ours: %s; tinygrad's: %s (%s)\n", a, apart[i].theirs ? b : "none", apart[i].why);
-        used++, line(f, a, sizeof a);
+        if (show && apart[i].why[0]) printf("   ours: %s; tinygrad's: %s (%s)\n", apart[i].ours ? a : "none", apart[i].theirs ? b : "none", apart[i].why);
+        used++;
+        if (apart[i].ours) line(f, a, sizeof a);
         if (apart[i].theirs) line(g, b, sizeof b);
     }
     fclose(f), fclose(g);
-    if (!n && used != 23) printf("FAIL %d of the 23 known differences\n", used), n = 1; /* (12 at the start, each there with either version; 3 levels; 8 changes of the tables) */
-    if (same < 60) printf("FAIL only %d lines are the same\n", same), n = 1;
-    if (!n) printf("ok t_gsp: %d lines as tinygrad's, %d known differences\n", same, used);
+    int all = golden ? 11 : 23;
+    if (!n && used != all) printf("FAIL %d of the %d known differences\n", used, all), n = 1; /* (12 at the start, each there with either version; 3 levels; 8 changes of the tables) */
+    if (same < (golden ? 30 : 60)) printf("FAIL only %d lines are the same\n", same), n = 1;
+    if (!n) printf("ok t_gsp: %s: %d lines as tinygrad's, %d known differences\n", golden ? "the golden image" : "the start and page tables", same, used);
     return n;
 }
 
@@ -319,6 +334,7 @@ int main(int argc, char **argv)
 {
     if (argc >= 3 && !strcmp(argv[1], "firmware")) return firmware(argv[2], argc > 3 ? argv[3] : "570.190") != 0;
     if (argc == 3 && !strcmp(argv[1], "log")) return told(argv[2], "/dev/stdout") != 0;
+    if (argc == 3 && !strcmp(argv[1], "golden")) return told_golden(argv[2], "/dev/stdout") != 0;
     if (argc == 4 && !strcmp(argv[1], "compare")) return compare(argv[2], argv[3], 1);
     char dir[] = "/tmp/t_gsp.XXXXXX", a[100], b[100], log[100], path[200];
     if (!mkdtemp(dir)) return perror(dir), 1;
@@ -326,10 +342,12 @@ int main(int argc, char **argv)
     if (firmware(a, "570.190") || firmware(b, "570.144")) return printf("FAIL t_gsp: no room in /tmp\n"), 1;
     told(a, log);
     bad += compare(log, "tests/gsp_tinygrad.txt", 0);
+    told_golden(a, log);
+    bad += compare(log, "tests/gsp_golden.txt", 0);
     int was = bad;
     hard(a, 0, 936, 0x230000), hard(b, 5, 928, 0x220000);
     printf("%s t_gsp: slow and scattered, messages of all sizes\n", bad > was ? "FAIL" : "ok"), was = bad;
-    bad += memory(a), was = bad;
+    bad += memory(a), bad += channels(a), was = bad;
     faults(a);
     printf("%s t_gsp: a card that fails\n", bad > was ? "FAIL" : "ok"), was = bad;
     files(a);

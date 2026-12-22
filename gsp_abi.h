@@ -73,7 +73,7 @@ enum { /* NV_VGPU_MSG_FUNCTION_* */
     RPC_FREE = 10, RPC_UNLOADING = 47, RPC_SET_PAGE_DIRECTORY = 54, RPC_STATIC_INFO = 65, RPC_CONTINUED = 71, RPC_SYSTEM_INFO = 72, RPC_REGISTRY = 73,
     RPC_CONTROL = 76, RPC_ALLOC = 103,
     /* NV_VGPU_MSG_EVENT_* */
-    EV_INIT_DONE = 0x1001, EV_CPU_SEQUENCER = 0x1002, EV_MMU_FAULT = 0x1005, EV_ERROR_LOG = 0x1006
+    EV_INIT_DONE = 0x1001, EV_CPU_SEQUENCER = 0x1002, EV_RC_TRIGGERED = 0x1004, EV_MMU_FAULT = 0x1005, EV_ERROR_LOG = 0x1006
 };
 
 /* GspSystemInfo: 928 bytes for 570.144, 936 for 570.190 */
@@ -137,4 +137,70 @@ struct gsp_static {
     gsp_u32 client, device, subdevice;  /* the GSP's own objects */
     gsp_u8 pad4[44];
 };
+
+/* rpc_rc_triggered_v: a channel was stopped (and those of its group with it) */
+struct gsp_rc { gsp_u32 engine, channel, gfid, level, type, scope, partition, at_lo, at_hi, fault; gsp_u8 callback, pad[3]; gsp_u32 journal; };
+
+/* ---- channels ---- */
+enum { /* classes: NV01_ROOT, NV01_DEVICE_0 ...; those with a letter in the name are the GB20x's */
+    GSP_ROOT = 0, GSP_DEVICE = 0x80, GSP_SUBDEVICE = 0x2080, GSP_VASPACE = 0x90f1, GSP_GROUP = 0xa06c, GSP_CTXSHARE = 0x9067,
+    GSP_GPFIFO_B = 0xca6f, GSP_COMPUTE_B = 0xcec0, GSP_COPY_B = 0xcab5
+};
+/* NV0000_ALLOC_PARAMETERS, NV0080_, NV2080_; NV_VASPACE_ALLOCATION_PARAMETERS, NV_CHANNEL_GROUP_, NV_CTXSHARE_ */
+struct gsp_root { gsp_u32 client, pid; char name[100]; gsp_u32 pad; gsp_u64 info; };
+struct gsp_device { gsp_u32 id, share, target, target2, flags, pad; gsp_u64 size, start, limit; gsp_u32 mode, pad2; };
+struct gsp_vaspace { gsp_u32 index, flags; gsp_u64 size, start, limit; gsp_u32 big, pad; gsp_u64 base; };
+#define GSP_VASPACE_EXTERNAL 8u         /* IS_EXTERNALLY_OWNED */
+struct gsp_group { gsp_u32 error, ecc, vaspace, engine; gsp_u8 plugin, pad[3]; };
+struct gsp_ctxshare { gsp_u32 vaspace, flags /* 1: ASYNC */, id; };
+/* NV_MEMORY_DESC_PARAMS, NV_CHANNEL_ALLOC_PARAMS */
+struct gsp_desc { gsp_u64 at, size; gsp_u32 space, cache; };
+enum { GSP_IN_VRAM = 2, GSP_UNCACHED = 1 };  /* ADDR_FBMEM, NV_MEMORY_UNCACHED */
+struct gsp_channel {
+    gsp_u32 error, buffer;
+    gsp_u64 ring;
+    gsp_u32 entries, flags, ctxshare, vaspace, userd_memory[8];
+    gsp_u64 userd_offset[8];
+    gsp_u32 engine, cid, subdevice, ecc;
+    struct gsp_desc instance, userd, ramfc, methods;
+    gsp_u32 group, internal;
+    struct gsp_desc error_at, ecc_at;
+    gsp_u32 pid, sub_pid, crypt[14], tpc;
+};
+#define GSP_CHANNEL_PRIVILEGED (1u << 5)
+#define GSP_CHANNEL_ID(n) (((n) & 7) << 8 | (n) >> 3 << 12 | 1u << 21) /* the caller chooses the channel's number */
+enum { GSP_INTERNAL_KERNEL = 2, GSP_INTERNAL_NO_NOTIFIERS = 1 << 2 | 1 << 4 };
+enum { GSP_ENGINE_GRAPHICS = 1 };       /* NV2080_ENGINE_TYPE_GRAPHICS; computes, too */
+
+/* NV2080_CTRL_FIFO_GET_DEVICE_INFO_TABLE_PARAMS: what engines there are, and in which runlist */
+struct gsp_engine { gsp_u32 data[16] /* 2: its type, 3: its runlist */, pbdma[2], fault[2], npbdma; char name[16]; };
+struct gsp_engines { gsp_u32 base, n; gsp_u8 more, pad[3]; struct gsp_engine e[32]; };
+#define GSP_GET_ENGINES 0x20801112u
+/* NV2080_CTRL_INTERNAL_STATIC_GR_GET_INFO_PARAMS: numbers of the first engine by their index (NV0080_CTRL_GR_INFO_INDEX_*) */
+struct gsp_gr_info { struct { gsp_u32 index, data; } v[8][58]; };
+enum { GR_SM_VERSION = 0xc, GR_WARPS_PER_SM = 0xd, GR_GPCS = 0x14, GR_TPC_PER_GPC = 0x17, GR_SM_PER_TPC = 0x20, GR_SUBCONTEXTS = 0x2c };
+#define GSP_GET_GR_INFO 0x20800a2au
+/* NV2080_CTRL_INTERNAL_STATIC_GR_GET_CONTEXT_BUFFERS_INFO_PARAMS: the size of each buffer that a context needs */
+struct gsp_ctx_info { struct { gsp_u32 size, align; } v[8][26]; };
+#define GSP_GET_CTX_INFO 0x20800a32u
+/* NV2080_CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE_PARAMS is one number */
+#define GSP_GET_METHODS_SIZE 0x20802a08u
+/* NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS: the firmware is told of these buffers */
+enum { /* NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_* */
+    CTX_MAIN = 0, CTX_PATCH = 2, CTX_BUNDLE = 3, CTX_POOL = 4, CTX_ATTRIBUTE = 5, CTX_RTV = 6, CTX_FECS = 9, CTX_ACCESS = 10, CTX_ALL_ACCESS = 11, CTX_KINDS = 12
+};
+struct gsp_promoted { gsp_u64 at, va, size; gsp_u32 attr; gsp_u16 id; gsp_u8 initialize, unmapped; };
+struct gsp_promote { gsp_u32 engine, client, channel, of, object, memory; gsp_u64 va, size; gsp_u32 n, pad; struct gsp_promoted e[16]; };
+#define GSP_PROMOTE_CTX 0x2080012bu
+enum { GSP_PROMOTE_VRAM = 4 };          /* NV2080_CTRL_GPU_INITIALIZE_CTX_APERTURE_VIDMEM, GPU_CACHEABLE_NO */
+/* NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN: one number; NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS: enable, skip */
+#define GSP_GET_TOKEN 0xc36f0108u
+#define GSP_SCHEDULE 0xa06c0101u
+
+/* NV_VIRTUAL_FUNCTION_DOORBELL: the channel's number, its runlist << 16, and that (RUNLIST_DOORBELL) */
+#define GSP_DOORBELL 0xbb0090u
+#define GSP_DOORBELL_RUNLIST (1u << 30)
+/* USERD (Nvca6fControl) has how far the ring is filled; an entry of the ring (NVCA6F_GP_ENTRY): commands below 1 TB */
+enum { GSP_USERD = 512, USERD_PUT = 0x8c };
+#define GSP_ENTRY(va, words) ((va) | (gsp_u64)(words) << 42 | 1ull << 41 /* LEVEL_SUBROUTINE, as everybody has it */)
 #endif

@@ -15,8 +15,8 @@ by [microc](https://github.com/SuperOptimizer/microc)'s `mcc`, and it reads cubi
 | `smi.c` | `mcuda-smi`: GPUs, memory, utilisation, pstate and processes, like nvidia-smi |
 | `ioctlspy.c` | LD_PRELOAD logger of every `/dev/nvidia*` ioctl, the reference trace of libcuda |
 | `cubench.c` | the same measurements on libcuda (dlopen'ed), for comparison |
-| `gsp.h`, `gsp.c`, `gsp_mem.c`, `gsp_vfio.c`, `gsp_abi.h`, `ranges.h` | a card without NVIDIA's kernel driver: its firmware started and spoken to through VFIO, its memory and page tables (GeForce RTX 50; begun, `docs/nvrm.md`) |
-| `gsptool.c` | `nvgsp [CARD [FIRMWARE-DIR]]`: starts that firmware, says what card it is, makes page tables, stops it |
+| `gsp.h`, `gsp.c`, `gsp_mem.c`, `gsp_chan.c`, `gsp_vfio.c`, `gsp_abi.h`, `ranges.h` | a card without NVIDIA's kernel driver: its firmware started and spoken to through VFIO, its memory and page tables, and queues for kernels and copies (GeForce RTX 50; begun, `docs/nvrm.md`) |
+| `gsptool.c` | `nvgsp [CARD [FIRMWARE-DIR]]`: starts that firmware, says what card it is, makes page tables, copies and runs a first kernel (`gsp_vadd.h`), stops it |
 | `t/` | the smoke test's kernels |
 | `docs/nvrm.md` | design, measurements, status |
 

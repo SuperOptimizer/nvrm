@@ -31,6 +31,20 @@
 #include "mem_mgr/gpu_vaspace.h"
 #include "published/hopper/gh100/dev_mmu.h"
 #include "published/blackwell/gb100/dev_vm.h"
+#include "alloc/alloc_channel.h"
+#include "ctrl/ctrla06c.h"
+#include "ctrl/ctrlc36f.h"
+#include "class/cl0000.h"
+#include "class/cl0080.h"
+#include "class/cl2080.h"
+#include "class/cl9067.h"
+#include "class/cl90f1.h"
+#include "class/cla06c.h"
+#include "class/clca6f.h"
+#include "class/clcab5.h"
+#include "class/clcec0.h"
+#include "gpu/fifo/kernel_channel.h"
+#include "published/blackwell/gb202/dev_vm.h"
 #include "gsp.h"
 
 #define SIZE(o, t) _Static_assert(sizeof(struct o) == sizeof(t), #o " is not as large as " #t)
@@ -132,3 +146,54 @@ F(gsp_static, bus_width, GspStaticConfigInfo, fb_bus_width); F(gsp_static, ram_t
 F(gsp_static, client, GspStaticConfigInfo, hInternalClient); F(gsp_static, device, GspStaticConfigInfo, hInternalDevice); F(gsp_static, subdevice, GspStaticConfigInfo, hInternalSubdevice);
 F(gsp_fb_region, base, NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO, base); F(gsp_fb_region, limit, NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO, limit); F(gsp_fb_region, reserved, NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO, reserved);
 F(gsp_fb_region, protected_, NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO, bProtected);
+
+/* ---- channels ---- */
+#define T rpc_rc_triggered_v
+SIZE(gsp_rc, T); F(gsp_rc, engine, T, nv2080EngineType); F(gsp_rc, channel, T, chid); F(gsp_rc, type, T, exceptType); F(gsp_rc, scope, T, scope);
+F(gsp_rc, at_lo, T, mmuFaultAddrLo); F(gsp_rc, at_hi, T, mmuFaultAddrHi); F(gsp_rc, fault, T, mmuFaultType); V(EV_RC_TRIGGERED, NV_VGPU_MSG_EVENT_RC_TRIGGERED);
+#undef T
+V(GSP_ROOT, NV01_ROOT); V(GSP_DEVICE, NV01_DEVICE_0); V(GSP_SUBDEVICE, NV20_SUBDEVICE_0); V(GSP_VASPACE, FERMI_VASPACE_A); V(GSP_GROUP, KEPLER_CHANNEL_GROUP_A); V(GSP_CTXSHARE, FERMI_CONTEXT_SHARE_A);
+V(GSP_GPFIFO_B, BLACKWELL_CHANNEL_GPFIFO_B); V(GSP_COMPUTE_B, BLACKWELL_COMPUTE_B); V(GSP_COPY_B, BLACKWELL_DMA_COPY_B);
+SIZE(gsp_root, NV0000_ALLOC_PARAMETERS); F(gsp_root, client, NV0000_ALLOC_PARAMETERS, hClient); F(gsp_root, pid, NV0000_ALLOC_PARAMETERS, processID); F(gsp_root, name, NV0000_ALLOC_PARAMETERS, processName);
+SIZE(gsp_device, NV0080_ALLOC_PARAMETERS); F(gsp_device, share, NV0080_ALLOC_PARAMETERS, hClientShare); F(gsp_device, mode, NV0080_ALLOC_PARAMETERS, vaMode); V(4, sizeof(NV2080_ALLOC_PARAMETERS));
+SIZE(gsp_vaspace, NV_VASPACE_ALLOCATION_PARAMETERS); F(gsp_vaspace, flags, NV_VASPACE_ALLOCATION_PARAMETERS, flags); F(gsp_vaspace, base, NV_VASPACE_ALLOCATION_PARAMETERS, vaBase); V(GSP_VASPACE_EXTERNAL, NV_VASPACE_ALLOCATION_FLAGS_IS_EXTERNALLY_OWNED);
+SIZE(gsp_group, NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS); F(gsp_group, vaspace, NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS, hVASpace); F(gsp_group, engine, NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS, engineType);
+SIZE(gsp_ctxshare, NV_CTXSHARE_ALLOCATION_PARAMETERS); F(gsp_ctxshare, vaspace, NV_CTXSHARE_ALLOCATION_PARAMETERS, hVASpace); F(gsp_ctxshare, flags, NV_CTXSHARE_ALLOCATION_PARAMETERS, flags); V(1, NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_ASYNC);
+SIZE(gsp_desc, NV_MEMORY_DESC_PARAMS); F(gsp_desc, at, NV_MEMORY_DESC_PARAMS, base); F(gsp_desc, size, NV_MEMORY_DESC_PARAMS, size); F(gsp_desc, space, NV_MEMORY_DESC_PARAMS, addressSpace); F(gsp_desc, cache, NV_MEMORY_DESC_PARAMS, cacheAttrib);
+V(GSP_IN_VRAM, ADDR_FBMEM); V(GSP_UNCACHED, NV_MEMORY_UNCACHED);
+#define T NV_CHANNEL_ALLOC_PARAMS
+SIZE(gsp_channel, T); F(gsp_channel, ring, T, gpFifoOffset); F(gsp_channel, entries, T, gpFifoEntries); F(gsp_channel, flags, T, flags); F(gsp_channel, ctxshare, T, hContextShare); F(gsp_channel, vaspace, T, hVASpace);
+F(gsp_channel, userd_memory, T, hUserdMemory); F(gsp_channel, userd_offset, T, userdOffset); F(gsp_channel, engine, T, engineType); F(gsp_channel, instance, T, instanceMem); F(gsp_channel, userd, T, userdMem);
+F(gsp_channel, ramfc, T, ramfcMem); F(gsp_channel, methods, T, mthdbufMem); F(gsp_channel, internal, T, internalFlags); F(gsp_channel, error_at, T, errorNotifierMem); F(gsp_channel, pid, T, ProcessID);
+#undef T
+V(GSP_CHANNEL_PRIVILEGED, DRF_DEF(OS04, _FLAGS, _PRIVILEGED_CHANNEL, _TRUE));
+V(GSP_CHANNEL_ID(0x7a5), DRF_DEF(OS04, _FLAGS, _CHANNEL_USERD_INDEX_PAGE_FIXED, _TRUE) | DRF_NUM(OS04, _FLAGS, _CHANNEL_USERD_INDEX_VALUE, 0x7a5 % 8) | DRF_NUM(OS04, _FLAGS, _CHANNEL_USERD_INDEX_PAGE_VALUE, 0x7a5 / 8));
+V(GSP_INTERNAL_KERNEL, DRF_DEF(_KERNELCHANNEL, _ALLOC_INTERNALFLAGS, _PRIVILEGE, _KERNEL));
+V(GSP_INTERNAL_NO_NOTIFIERS, DRF_DEF(_KERNELCHANNEL, _ALLOC_INTERNALFLAGS, _ERROR_NOTIFIER_TYPE, _NONE) | DRF_DEF(_KERNELCHANNEL, _ALLOC_INTERNALFLAGS, _ECC_ERROR_NOTIFIER_TYPE, _NONE));
+V(GSP_ENGINE_GRAPHICS, NV2080_ENGINE_TYPE_GRAPHICS);
+SIZE(gsp_engine, NV2080_CTRL_FIFO_DEVICE_ENTRY); F(gsp_engine, name, NV2080_CTRL_FIFO_DEVICE_ENTRY, engineName); V(2, ENGINE_INFO_TYPE_RM_ENGINE_TYPE); V(3, ENGINE_INFO_TYPE_RUNLIST);
+#define T NV2080_CTRL_FIFO_GET_DEVICE_INFO_TABLE_PARAMS
+SIZE(gsp_engines, T); F(gsp_engines, base, T, baseIndex); F(gsp_engines, n, T, numEntries); F(gsp_engines, more, T, bMore); F(gsp_engines, e, T, entries); V(GSP_GET_ENGINES, NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE);
+#undef T
+SIZE(gsp_gr_info, NV2080_CTRL_INTERNAL_STATIC_GR_GET_INFO_PARAMS); F(gsp_gr_info, v[1], NV2080_CTRL_INTERNAL_STATIC_GR_GET_INFO_PARAMS, engineInfo[1]); V(GSP_GET_GR_INFO, NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_INFO);
+V(GR_SM_VERSION, NV2080_CTRL_GR_INFO_INDEX_SM_VERSION); V(GR_WARPS_PER_SM, NV2080_CTRL_GR_INFO_INDEX_MAX_WARPS_PER_SM); V(GR_GPCS, NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_GPCS); V(GR_TPC_PER_GPC, NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_TPC_PER_GPC);
+V(GR_SM_PER_TPC, NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_SM_PER_TPC); V(GR_SUBCONTEXTS, NV2080_CTRL_GR_INFO_INDEX_MAX_SUBCONTEXT_COUNT);
+SIZE(gsp_ctx_info, NV2080_CTRL_INTERNAL_STATIC_GR_GET_CONTEXT_BUFFERS_INFO_PARAMS); F(gsp_ctx_info, v[1], NV2080_CTRL_INTERNAL_STATIC_GR_GET_CONTEXT_BUFFERS_INFO_PARAMS, engineContextBuffersInfo[1]);
+V(GSP_GET_CTX_INFO, NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO); V(GSP_GET_METHODS_SIZE, NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE); V(4, sizeof(NV2080_CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE_PARAMS));
+#define T NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS
+SIZE(gsp_promote, T); F(gsp_promote, engine, T, engineType); F(gsp_promote, of, T, hChanClient); F(gsp_promote, object, T, hObject); F(gsp_promote, n, T, entryCount); F(gsp_promote, e, T, promoteEntry); V(GSP_PROMOTE_CTX, NV2080_CTRL_CMD_GPU_PROMOTE_CTX);
+#undef T
+#define T NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY
+SIZE(gsp_promoted, T); F(gsp_promoted, at, T, gpuPhysAddr); F(gsp_promoted, va, T, gpuVirtAddr); F(gsp_promoted, size, T, size); F(gsp_promoted, attr, T, physAttr); F(gsp_promoted, id, T, bufferId);
+F(gsp_promoted, initialize, T, bInitialize); F(gsp_promoted, unmapped, T, bNonmapped);
+#undef T
+V(GSP_PROMOTE_VRAM, DRF_DEF(2080, _CTRL_GPU_INITIALIZE_CTX, _APERTURE, _VIDMEM) | DRF_DEF(2080, _CTRL_GPU_INITIALIZE_CTX, _GPU_CACHEABLE, _NO));
+/* a buffer's number for the firmware, and its place in the list of sizes: gsp_chan.c's table */
+#define ID(a, b, at, k) V(a, NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_##b); V(at, NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS##k)
+ID(CTX_MAIN, MAIN, 0, ); ID(CTX_PATCH, PATCH, 16, _PATCH); ID(CTX_BUNDLE, BUFFER_BUNDLE_CB, 17, _BUNDLE_CB); ID(CTX_POOL, PAGEPOOL, 18, _PAGEPOOL_GLOBAL); ID(CTX_ATTRIBUTE, ATTRIBUTE_CB, 19, _ATTRIBUTE_CB);
+ID(CTX_RTV, RTV_CB_GLOBAL, 20, _RTV_CB_GLOBAL); ID(CTX_FECS, FECS_EVENT, 23, _FECS_EVENT); ID(CTX_ACCESS, PRIV_ACCESS_MAP, 24, _PRIV_ACCESS_MAP); V(CTX_ALL_ACCESS, NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_UNRESTRICTED_PRIV_ACCESS_MAP);
+V(GSP_GET_TOKEN, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN); V(4, sizeof(NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS)); V(GSP_SCHEDULE, NVA06C_CTRL_CMD_GPFIFO_SCHEDULE);
+V(__builtin_offsetof(NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS, bEnable), 0); V(2, sizeof(NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS));
+V(GSP_DOORBELL, DRF_BASE(NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET) + NV_VIRTUAL_FUNCTION_DOORBELL); V(GSP_DOORBELL_RUNLIST, DRF_DEF(_VIRTUAL_FUNCTION, _DOORBELL, _RUNLIST_DOORBELL, _ENABLE)); V(1 << 16, DRF_NUM(_VIRTUAL_FUNCTION, _DOORBELL, _RUNLIST_ID, 1));
+V(GSP_USERD, sizeof(Nvca6fControl)); V(USERD_PUT, __builtin_offsetof(Nvca6fControl, GPPut));
+V(GSP_ENTRY(0, 3) >> 32, DRF_DEF(CA6F, _GP_ENTRY1, _LEVEL, _SUBROUTINE) | DRF_NUM(CA6F, _GP_ENTRY1, _LENGTH, 3));

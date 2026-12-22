@@ -39,15 +39,15 @@ $(B)/ioctlspy.so: ioctlspy.c | $(B)
 	$(MCC) $(CFLAGS) -shared -fPIC -o $@ ioctlspy.c -ldl
 $(B)/cubench: cubench.c | $(B)
 	$(MCC) $(CFLAGS) -o $@ cubench.c -ldl
-$(B)/nvgsp: gsptool.c gsp.c gsp_mem.c gsp_vfio.c gsp.h gsp_abi.h ranges.h | $(B)
-	$(MCC) -static $(CFLAGS) -o $@ gsptool.c gsp.c gsp_mem.c gsp_vfio.c
+$(B)/nvgsp: gsptool.c gsp.c gsp_mem.c gsp_chan.c gsp_vfio.c gsp.h gsp_abi.h gsp_vadd.h ranges.h | $(B)
+	$(MCC) -static $(CFLAGS) -o $@ gsptool.c gsp.c gsp_mem.c gsp_chan.c gsp_vfio.c
 $(B):
 	mkdir -p $(B)
 
 $(B)/t_cpu: tests/t_cpu.c nvrm.c nvrm.h $(SASS)/cubin.c | $(B)
 	$(MCC) $(NVCFLAGS) -o $@ tests/t_cpu.c $(SASS)/cubin.c
-$(B)/t_gsp: tests/t_gsp.c tests/t_gsp_mem.c tests/fakecard.c tests/fakecard.h gsp.c gsp_mem.c gsp.h gsp_abi.h ranges.h | $(B)
-	$(MCC) $(CFLAGS) -o $@ tests/t_gsp.c tests/t_gsp_mem.c tests/fakecard.c gsp.c gsp_mem.c
+$(B)/t_gsp: tests/t_gsp.c tests/t_gsp_mem.c tests/t_gsp_chan.c tests/fakecard.c tests/fakecard.h tests/fakechan.h gsp.c gsp_mem.c gsp_chan.c gsp.h gsp_abi.h gsp_vadd.h ranges.h | $(B)
+	$(MCC) $(CFLAGS) -o $@ tests/t_gsp.c tests/t_gsp_mem.c tests/t_gsp_chan.c tests/fakecard.c gsp.c gsp_mem.c gsp_chan.c
 endif
 
 test: $(B)/t_cpu $(B)/t_gsp $(B)/mcuda-smi $(B)/nvgsp
