@@ -1,6 +1,6 @@
 # nvrm for microbuild (github.com/SuperOptimizer/microbuild): the Makefile's commands, so the same bytes.
-#   microbuild                       libnvrm.a, nvrmtool, mcuda-smi, ioctlspy.so, cubench (in build/)
-#   microbuild test :t_cpu           the CPU-side tests
+#   microbuild                       libnvrm.a, nvrmtool, mcuda-smi, ioctlspy.so, cubench, nvgsp (in build/)
+#   microbuild test :t_cpu :t_gsp    the CPU-side tests
 # MCC: the compiler (default: mcc on PATH); SASS: sassy's sources (default ../sassy).
 MCC = env("MCC", "mcc")
 SASS = env("SASS", "../sassy")   # (as the Makefile spells it: relative in -I and the sources, absolute in the macros)
@@ -23,9 +23,14 @@ c_binary(name = "mcuda-smi", cc = MCC, onestep = True, srcs = ["smi.c"], copts =
 c_binary(name = "ioctlspy", out = "ioctlspy.so", cc = MCC, onestep = True, srcs = ["ioctlspy.c"], copts = CFLAGS + ["-shared", "-fPIC"],
          linkopts = ["-ldl"])
 c_binary(name = "cubench", cc = MCC, onestep = True, srcs = ["cubench.c"], copts = CFLAGS, linkopts = ["-ldl"])
-filegroup(name = "default", srcs = [":libnvrm", ":nvrmtool", ":mcuda-smi", ":ioctlspy", ":cubench"])
+c_binary(name = "nvgsp", cc = MCC, onestep = True, srcs = ["gsptool.c", "gsp.c", "gsp_vfio.c"], inputs = ["gsp.h", "gsp_abi.h"],
+         copts = ["-static"] + CFLAGS)
+filegroup(name = "default", srcs = [":libnvrm", ":nvrmtool", ":mcuda-smi", ":ioctlspy", ":cubench", ":nvgsp"])
 
 c_binary(name = "t_cpu_bin", out = "t_cpu", cc = MCC, onestep = True, srcs = ["tests/t_cpu.c", SASS + "/cubin.c"], inputs = HDRS + ["nvrm.c"],
          copts = NVCFLAGS)
 test(name = "t_cpu", cmd = [":t_cpu_bin"])
+c_binary(name = "t_gsp_bin", out = "t_gsp", cc = MCC, onestep = True, srcs = ["tests/t_gsp.c", "tests/fakecard.c", "gsp.c"],
+         inputs = ["gsp.h", "gsp_abi.h", "tests/fakecard.h"], copts = CFLAGS)
+test(name = "t_gsp", cmd = [":t_gsp_bin"], data = ["tests/gsp_tinygrad.txt"])
 test(name = "precommit", cmd = ["sh", "scripts/precommit.sh", "--all"], data = glob(["**"], exclude = ["build/**"]))

@@ -184,6 +184,51 @@ nwc already replays each step as a CUDA graph (`src/jit.c`, `graphs_on()`), so i
   does, with zero-padded oversize parameter blocks. An unknown driver is refused, naming the version: no guessing.
   Each version gets its own `ioctlspy` trace of libcuda running the vadd program, as the reference.
 
+## Without the kernel driver
+
+Since NVIDIA's Turing the resource manager (what the RM API talks to) runs on a processor of the card's own, the GSP, as
+firmware that NVIDIA publishes. The kernel driver starts it and passes messages on. `gsp.c` does both from a
+program, with the card given to it by VFIO: on Linux (`vfio-pci`), and on micros, which has no NVIDIA driver.
+GB20x only (GeForce RTX 50), the only cards we have to try.
+
+| step | state |
+|---|---|
+| 1. start the firmware, exchange messages, stop it | written and tested against a card that is made up (`tests/fakecard.c`); **not yet run on a real one** |
+| 2. memory: page tables, VRAM and GPU addresses | to do |
+| 3. channels: compute and copy, the vector-add smoke test | to do |
+| 4. on a real card | to do |
+| 5. the same API as `nvrm.h`, so that mcuda runs on it | to do |
+
+What happens at a start: the card's own boot is waited for (a reset, if somebody's firmware is still in it); the firmware
+(64 MB) with its page lists, two message queues and the first messages are laid out in memory; the FSP, the card's
+security processor, is told where, and checks and starts NVIDIA's signed first program (the FMC), which sets the card's
+protected memory up and starts the resource manager; that sends some registers to be written and says that it is done.
+From then on objects and controls are messages, with the same classes and structures as through the kernel driver.
+
+**Versions.** 570.144 (linux-firmware) and 570.190 (what tinygrad uses). They differ in one structure and one size (the
+table in `gsp.c`); another version is refused.
+
+**Trying it.** The card and its sound function have to be `vfio-pci`'s, and no process may use them. Then, as root:
+
+    sh scripts/firmware.sh fw && build/nvgsp 0000:01:00.0 fw
+
+It should name the card, its memory and its engines, and say "stopped in order". Without an I/O MMU the bootloader and
+the like have to be in one piece of memory: `sysctl vm.nr_hugepages=8` on Linux.
+
+**How it is checked.**
+- `make test`: `tests/t_gsp.c` against the made-up card, which follows every address that it is given and complains of
+  what a card would trip over; slow answers, scattered memory, messages of all sizes, 25 ways for the card to fail and
+  12 for the firmware's files. What the card was told is compared line by line with what tinygrad's own code told the
+  same made-up card (`tests/gsp_tinygrad.txt`). The differences are listed, with reasons, in `t_gsp.c`: we
+  do as NVIDIA's driver does there, and the card is kept from memory at the end.
+- `tests/gsp_check.sh`: every structure's size and fields against NVIDIA's headers (open-gpu-kernel-modules at both
+  versions), and the comparison with tinygrad again, with NVIDIA's firmware too. It needs those sources.
+- `tests/t_vfio.c`: `gsp_vfio.c` with QEMU's teaching device, which does DMA: under Linux with and without an I/O MMU, and
+  under micros.
+
+What only a real card can show: that the FSP accepts it, that a VFIO reset is enough after a program that died, and the
+times.
+
 ## 4. Plan: making it mcuda's back end (sm_80/86/89/120)
 
 mcuda's hardware back end calls libcuda through one table (`cuda/hw/hw.h` `HW_DRIVER`: 77 functions, plus 3 by

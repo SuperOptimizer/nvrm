@@ -1,5 +1,5 @@
 # nvrm: NVIDIA GPUs through the kernel driver's RM API, no NVIDIA user space. Built by mcc (microc).
-#   make [MCC=path/to/mcc] [SASS=path/to/sassy]   libnvrm.a, nvrmtool, mcuda-smi, ioctlspy.so, cubench
+#   make [MCC=path/to/mcc] [SASS=path/to/sassy]   libnvrm.a, nvrmtool, mcuda-smi, ioctlspy.so, cubench, nvgsp
 #   make test                                     CPU-side tests (no GPU needed)
 #   make gpu-test [GPU=0]                         smoke test on a GPU the process can have to itself
 # SASS: sassy's sources (github.com/SuperOptimizer/sassy; or a microc checkout's sass/): the cubin reader for the library,
@@ -14,15 +14,15 @@ NVCFLAGS = $(CFLAGS) -I. -I$(SASS) -DNVRM_CUBIN_H='"$(abspath $(SASS))/cubin.h"'
 SASSMAIN = pxdiff.c sasstool.c pxreduce.c pxtool.c remark_tool.c hazard.c   # (programs, and hazard.c, which sched.c includes)
 SASSSRC = $(filter-out $(addprefix $(SASS)/,$(SASSMAIN)),$(sort $(wildcard $(SASS)/*.c)))   # (sorted: wildcard's order is the locale's)
 
-all: $(B)/libnvrm.a $(B)/nvrmtool $(B)/mcuda-smi $(B)/ioctlspy.so $(B)/cubench
+all: $(B)/libnvrm.a $(B)/nvrmtool $(B)/mcuda-smi $(B)/ioctlspy.so $(B)/cubench $(B)/nvgsp
 
 # With microbuild on PATH or in ~/.local/bin (github.com/SuperOptimizer/microbuild; or MB=path) and B=build, the
 # targets come from BUILD (the same commands and bytes, cached by content); without it (MB=) from the rules below.
 MB ?= $(firstword $(shell command -v microbuild 2>/dev/null) $(wildcard $(HOME)/.local/bin/microbuild))
 ifneq ($(and $(strip $(MB)),$(filter build,$(B))),)
-$(B)/libnvrm.a $(B)/nvrmtool $(B)/mcuda-smi $(B)/ioctlspy.so $(B)/cubench $(B)/t_cpu: mb ;
+$(B)/libnvrm.a $(B)/nvrmtool $(B)/mcuda-smi $(B)/ioctlspy.so $(B)/cubench $(B)/nvgsp $(B)/t_cpu $(B)/t_gsp: mb ;
 mb:
-	@MCC='$(MCC)' SASS='$(SASS)' CFLAGS='$(CFLAGS)' $(MB) $(if $(findstring s,$(firstword -$(MAKEFLAGS))),-s) $(patsubst -j,,$(filter -j%,$(MAKEFLAGS))) :default :t_cpu_bin
+	@MCC='$(MCC)' SASS='$(SASS)' CFLAGS='$(CFLAGS)' $(MB) $(if $(findstring s,$(firstword -$(MAKEFLAGS))),-s) $(patsubst -j,,$(filter -j%,$(MAKEFLAGS))) :default :t_cpu_bin :t_gsp_bin
 .PHONY: mb
 else
 $(B)/nvrm.o: nvrm.c nvrm.h | $(B)
@@ -39,15 +39,20 @@ $(B)/ioctlspy.so: ioctlspy.c | $(B)
 	$(MCC) $(CFLAGS) -shared -fPIC -o $@ ioctlspy.c -ldl
 $(B)/cubench: cubench.c | $(B)
 	$(MCC) $(CFLAGS) -o $@ cubench.c -ldl
+$(B)/nvgsp: gsptool.c gsp.c gsp_vfio.c gsp.h gsp_abi.h | $(B)
+	$(MCC) -static $(CFLAGS) -o $@ gsptool.c gsp.c gsp_vfio.c
 $(B):
 	mkdir -p $(B)
 
 $(B)/t_cpu: tests/t_cpu.c nvrm.c nvrm.h $(SASS)/cubin.c | $(B)
 	$(MCC) $(NVCFLAGS) -o $@ tests/t_cpu.c $(SASS)/cubin.c
+$(B)/t_gsp: tests/t_gsp.c tests/fakecard.c tests/fakecard.h gsp.c gsp.h gsp_abi.h | $(B)
+	$(MCC) $(CFLAGS) -o $@ tests/t_gsp.c tests/fakecard.c gsp.c
 endif
 
-test: $(B)/t_cpu $(B)/mcuda-smi
+test: $(B)/t_cpu $(B)/t_gsp $(B)/mcuda-smi $(B)/nvgsp
 	$(B)/t_cpu
+	$(B)/t_gsp
 	sh scripts/precommit.sh --all
 gpu-test: $(B)/nvrmtool $(B)/mcuda-smi
 	sh tests/gpu_smoke.sh $(B) $(GPU)
