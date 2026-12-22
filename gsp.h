@@ -20,12 +20,19 @@ struct gsp_bus {
        `together` is asked (2 MB at most), anywhere else. 0: none, and why */
     void *(*dma)(void *at, size_t size, int together, gsp_u64 *page, char *why);
     void (*dma_free)(void *at, void *p, size_t size);
+    /* memory of the caller's (whole pages) that the card reaches from now on, until take_back; the
+       same is not lent twice at a time. 0; or -1, and why */
+    int (*lend)(void *at, void *p, size_t size, gsp_u64 *page, char *why);
+    void (*take_back)(void *at, void *p, size_t size);
+    /* a part of BAR1, from off on, at the address `where`, which is free (munmap ends it). 0, or -1 */
+    int (*look)(void *at, void *where, gsp_u64 off, size_t size);
     void (*wait)(void *at, unsigned us);
     gsp_u64 (*now)(void *at);                                     /* us */
     void (*say)(void *at, const char *line);                      /* what the card reports by itself; may be 0 */
     gsp_u64 bar[6];                                               /* where the CPU has the BARs */
     volatile void *vram;                                          /* BAR1: the card's memory from its start, as far */
     gsp_u64 vram_size;                                            /* as the CPU sees it; 0: not at all */
+    int combined;                                                 /* what is written there goes in lines of 64 bytes, not one by one */
     unsigned domain, bus, dev, fn;
 };
 
@@ -59,6 +66,7 @@ enum { /* kinds */
     GSP_VRAM,                                    /* the card's memory; in pieces, if it has to be */
     GSP_VRAM_SEEN,                               /* in one piece, where the CPU sees it, too */
     GSP_HOST,                                    /* the computer's */
+    GSP_LENT,                                    /* the computer's, and the caller's (gsp_mem_lend only) */
     GSP_WHOLE = 16                               /* | GSP_VRAM: in one piece */
 };
 struct gsp_seg { gsp_u64 at, size; };
@@ -74,6 +82,11 @@ struct gsp_mem *gsp_mem_open(struct gsp *g);     /* 0: gsp_why */
 void gsp_mem_close(struct gsp_mem *m);
 /* at the address va, or at a free one if that is 0. Its content is what was there before. 0, or -1 */
 int gsp_mem_alloc(struct gsp_mem *m, gsp_u64 size, int kind, gsp_u64 va, struct gsp_buf *b);
+gsp_u64 gsp_mem_size(gsp_u64 size);              /* what b->size will be */
+/* memory that is there already, for the card at the address va, until gsp_mem_free. Whole pages. 0, or -1 */
+int gsp_mem_lend(struct gsp_mem *m, void *p, gsp_u64 size, gsp_u64 va, struct gsp_buf *b);
+/* a GSP_VRAM_SEEN is at the address `where` for the CPU, too, until munmap. 0, or -1 */
+int gsp_mem_look(struct gsp_mem *m, const struct gsp_buf *b, void *where);
 int gsp_mem_free(struct gsp_mem *m, struct gsp_buf *b); /* -1: the card may still use it, so it is still there */
 /* Addresses without memory: a free range (0: none), and back. */
 gsp_u64 gsp_va_take(struct gsp_mem *m, gsp_u64 size, gsp_u64 align);
@@ -98,6 +111,21 @@ void gsp_mem_left(struct gsp_mem *m, gsp_u64 *left, gsp_u64 *all);
 struct gsp_gpu;
 struct gsp_gpu *gsp_open(struct gsp *g);
 struct gsp_mem *gsp_gpu_mem(struct gsp_gpu *u);
+/* For a caller that fills rings itself (nvrm.c): the same without the two queues. gsp_ring makes one; those for the
+   graphics engine (GSP_KERNELS, GSP_COPIES) run after gsp_run, or at once if that was before. */
+struct gsp_gpu *gsp_open_bare(struct gsp *g);
+enum { GSP_COPIES = 0,                           /* copies in turns with the kernels */
+       GSP_KERNELS = 1,                          /* kernels: the second and later ones beside the first's */
+       GSP_COPY0 = 9, GSP_COPY9 = 18 };          /* a copy engine that has nothing to do with the kernels, if there is that one */
+#define GSP_RING 1024                            /* entries */
+struct gsp_ring { volatile gsp_u64 *ring; volatile gsp_u32 *put; gsp_u32 token, id, engine; }; /* token: for GSP_DOORBELL */
+int gsp_ring(struct gsp_gpu *u, int what, struct gsp_ring *r); /* 0, or -1 */
+int gsp_run(struct gsp_gpu *u);
+struct gsp_shape { gsp_u32 sm_version, gpcs, tpc_per_gpc, sm_per_tpc, warps_per_sm, sms; }; /* as there can be; sms: as there are */
+const struct gsp_shape *gsp_gpu_shape(struct gsp_gpu *u);
+long gsp_gpu_control(struct gsp_gpu *u, gsp_u32 cmd, void *p, gsp_u32 size); /* of our "subdevice" */
+/* The channels are gone, and nothing uses the memory any more: then other buffers can go. gsp_shut does it, too. */
+int gsp_halt(struct gsp_gpu *u);
 /* All of it gone again; other buffers of gsp_gpu_mem were freed before. -1: the firmware does not do it, so the card may
    still use the memory: it stays, and the card should be stopped. */
 int gsp_shut(struct gsp_gpu *u);
@@ -125,4 +153,7 @@ const struct gsp_bus *gsp_bus(struct gsp *g);
    I/O MMU, or without (on micros always). 0, or -1 and why. */
 int gsp_vfio_open(struct gsp_bus *b, const char *addr, char *why);
 void gsp_vfio_close(struct gsp_bus *b);
+int gsp_vfio_count(void);                        /* how many "#n" there are */
+/* in the child of a fork: only its copies of the files go; the card is the parent's */
+void gsp_vfio_forget(struct gsp_bus *b);
 #endif

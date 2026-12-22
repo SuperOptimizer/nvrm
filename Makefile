@@ -11,6 +11,8 @@ GPU ?= 0
 B ?= build
 CFLAGS ?= -O2
 NVCFLAGS = $(CFLAGS) -I. -I$(SASS) -DNVRM_CUBIN_H='"$(abspath $(SASS))/cubin.h"'
+OWN = own.c gsp.c gsp_mem.c gsp_chan.c gsp_vfio.c   # the card without a kernel driver
+OWNH = own.h gsp.h gsp_abi.h gsp_vadd.h ranges.h
 SASSMAIN = pxdiff.c sasstool.c pxreduce.c pxtool.c remark_tool.c hazard.c   # (programs, and hazard.c, which sched.c includes)
 SASSSRC = $(filter-out $(addprefix $(SASS)/,$(SASSMAIN)),$(sort $(wildcard $(SASS)/*.c)))   # (sorted: wildcard's order is the locale's)
 
@@ -20,19 +22,19 @@ all: $(B)/libnvrm.a $(B)/nvrmtool $(B)/mcuda-smi $(B)/ioctlspy.so $(B)/cubench $
 # targets come from BUILD (the same commands and bytes, cached by content); without it (MB=) from the rules below.
 MB ?= $(firstword $(shell command -v microbuild 2>/dev/null) $(wildcard $(HOME)/.local/bin/microbuild))
 ifneq ($(and $(strip $(MB)),$(filter build,$(B))),)
-$(B)/libnvrm.a $(B)/nvrmtool $(B)/mcuda-smi $(B)/ioctlspy.so $(B)/cubench $(B)/nvgsp $(B)/t_cpu $(B)/t_gsp: mb ;
+$(B)/libnvrm.a $(B)/nvrmtool $(B)/mcuda-smi $(B)/ioctlspy.so $(B)/cubench $(B)/nvgsp $(B)/t_cpu $(B)/t_gsp $(B)/t_own: mb ;
 mb:
-	@MCC='$(MCC)' SASS='$(SASS)' CFLAGS='$(CFLAGS)' $(MB) $(if $(findstring s,$(firstword -$(MAKEFLAGS))),-s) $(patsubst -j,,$(filter -j%,$(MAKEFLAGS))) :default :t_cpu_bin :t_gsp_bin
+	@MCC='$(MCC)' SASS='$(SASS)' CFLAGS='$(CFLAGS)' $(MB) $(if $(findstring s,$(firstword -$(MAKEFLAGS))),-s) $(patsubst -j,,$(filter -j%,$(MAKEFLAGS))) :default :t_cpu_bin :t_gsp_bin :t_own_bin
 .PHONY: mb
 else
-$(B)/nvrm.o: nvrm.c nvrm.h | $(B)
-	$(MCC) $(NVCFLAGS) -c -o $@ nvrm.c
+$(B)/%.o: %.c nvrm.h $(OWNH) | $(B)
+	$(MCC) $(NVCFLAGS) -c -o $@ $<
 $(B)/cubin.o: $(SASS)/cubin.c | $(B)
 	$(MCC) $(CFLAGS) -I$(SASS) -c -o $@ $(SASS)/cubin.c
-$(B)/libnvrm.a: $(B)/nvrm.o $(B)/cubin.o
+$(B)/libnvrm.a: $(B)/nvrm.o $(OWN:%.c=$(B)/%.o) $(B)/cubin.o
 	rm -f $@ && ar rcs $@ $^
-$(B)/nvrmtool: nvrmtool.c nvrm.c nvrm.h $(SASSSRC) | $(B)
-	$(MCC) $(NVCFLAGS) -DNVRM_SASS_DIR=$(abspath $(SASS)) -o $@ nvrmtool.c nvrm.c $(SASSSRC) -lm -lpthread
+$(B)/nvrmtool: nvrmtool.c nvrm.c $(OWN) nvrm.h $(OWNH) $(SASSSRC) | $(B)
+	$(MCC) $(NVCFLAGS) -DNVRM_SASS_DIR=$(abspath $(SASS)) -o $@ nvrmtool.c nvrm.c $(OWN) $(SASSSRC) -lm -lpthread
 $(B)/mcuda-smi: smi.c | $(B)
 	$(MCC) -static $(CFLAGS) -o $@ smi.c
 $(B)/ioctlspy.so: ioctlspy.c | $(B)
@@ -44,15 +46,18 @@ $(B)/nvgsp: gsptool.c gsp.c gsp_mem.c gsp_chan.c gsp_vfio.c gsp.h gsp_abi.h gsp_
 $(B):
 	mkdir -p $(B)
 
-$(B)/t_cpu: tests/t_cpu.c nvrm.c nvrm.h $(SASS)/cubin.c | $(B)
-	$(MCC) $(NVCFLAGS) -o $@ tests/t_cpu.c $(SASS)/cubin.c
-$(B)/t_gsp: tests/t_gsp.c tests/t_gsp_mem.c tests/t_gsp_chan.c tests/fakecard.c tests/fakecard.h tests/fakechan.h gsp.c gsp_mem.c gsp_chan.c gsp.h gsp_abi.h gsp_vadd.h ranges.h | $(B)
+$(B)/t_cpu: tests/t_cpu.c nvrm.c $(OWN) nvrm.h $(OWNH) $(SASS)/cubin.c | $(B)
+	$(MCC) $(NVCFLAGS) -o $@ tests/t_cpu.c $(OWN) $(SASS)/cubin.c
+$(B)/t_gsp: tests/t_gsp.c tests/t_gsp_mem.c tests/t_gsp_chan.c tests/fakecard.c tests/fakecard.h tests/fakechan.h tests/fakefw.h gsp.c gsp_mem.c gsp_chan.c gsp.h gsp_abi.h gsp_vadd.h ranges.h | $(B)
 	$(MCC) $(CFLAGS) -o $@ tests/t_gsp.c tests/t_gsp_mem.c tests/t_gsp_chan.c tests/fakecard.c gsp.c gsp_mem.c gsp_chan.c
+$(B)/t_own: tests/t_own.c tests/fakevfio.c tests/fakevfio.h tests/fakecard.c tests/fakecard.h tests/fakechan.h tests/fakefw.h tests/vadd_cubin.h nvrm.c $(OWN) nvrm.h $(OWNH) $(SASS)/cubin.c | $(B)
+	$(MCC) $(NVCFLAGS) -o $@ tests/t_own.c tests/fakevfio.c tests/fakecard.c nvrm.c $(filter-out gsp_vfio.c,$(OWN)) $(SASS)/cubin.c -lpthread
 endif
 
-test: $(B)/t_cpu $(B)/t_gsp $(B)/mcuda-smi $(B)/nvgsp
+test: $(B)/t_cpu $(B)/t_gsp $(B)/t_own $(B)/mcuda-smi $(B)/nvgsp
 	$(B)/t_cpu
 	$(B)/t_gsp
+	$(B)/t_own
 	sh scripts/precommit.sh --all
 gpu-test: $(B)/nvrmtool $(B)/mcuda-smi
 	sh tests/gpu_smoke.sh $(B) $(GPU)

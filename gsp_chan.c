@@ -18,8 +18,10 @@ typedef gsp_u32 u32;
 typedef gsp_u64 u64;
 enum {
     FIRST = 0xc1e00004, CLIENT = 0xc1e00005,             /* the client for the golden image; ours */
-    DEVICE = 0xcf000001, SUBDEVICE, SPACE, CHANNEL, COMPUTE, COPY, GROUP, SHARE, CHANNEL2, /* objects, the same numbers in both */
-    PG = 4096, ENTRIES = 1024, COMMANDS = 65536 / 4,     /* of a ring; words of commands for them */
+    DEVICE = 0xcf000001, SUBDEVICE, SPACE, CHANNEL, COMPUTE, COPY, GROUP, SHARE, /* objects, the same numbers in both */
+    MADE = 0xcf000100,                                   /* and of the n-th channel, 8 * n on: itself, its engine, its context */
+    CHANNELS = 32,
+    PG = 4096, ENTRIES = GSP_RING, COMMANDS = 65536 / 4,     /* of a ring; words of commands for them */
     SLOTS = 64, SLOT = 8192, BANK = 0x380,               /* launches in flight, bytes for each; where parameters start in bank 0 */
     TO_COMPUTE = 1, TO_COPY = 4,                         /* subchannels */
     FRAME = 0x400                                        /* bytes of local memory a thread; of them 0x240 are not the program's */
@@ -39,10 +41,11 @@ static const struct { int id, size, how; } state[] = {
 enum { STATES = sizeof state / sizeof *state };
 
 struct queue {
-    struct gsp_buf own, words;   /* the instance block, USERD, the ring and the first one's buffer for methods; commands and the number of what is done */
-    volatile u64 *ring, *done;
-    volatile u32 *put, *cmd;
-    u32 at, pos, start, token;   /* the next entry; the next word, and where those start that are not sent yet */
+    struct gsp_ring r;
+    struct gsp_buf words;        /* commands, and the number of what is done */
+    volatile u64 *done;
+    volatile u32 *cmd;
+    u32 at, pos, start;          /* the next entry; the next word, and where those start that are not sent yet */
     u64 value;                   /* the number of what was sent last */
     int on;
 };
@@ -50,10 +53,13 @@ struct gsp_gpu {
     struct gsp *g;
     struct gsp_mem *m;
     const struct gsp_bus *b;
-    struct gsp_buf state[STATES], local, slots;
+    struct gsp_buf state[STATES], local, slots, made[CHANNELS]; /* made: each channel's instance block, USERD, ring and buffer for methods */
     u64 size[STATES], per_tpc, local_size, slot_value[SLOTS];
-    u32 runlist, methods, sm_version, warps, slot;
+    u32 runlist, copy[10], methods, slot; /* the runlists of the graphics engine and of the copy engines; -1: none */
+    struct gsp_shape shape;
     int first, client, attached, group; /* what there is: the client for the golden image; ours; its page tables; its channels */
+    int nmade, kernels, runs;
+    u8 alone[CHANNELS]; /* those without a group */
     struct queue q[2];
 };
 
@@ -79,30 +85,36 @@ static int client(struct gsp_gpu *u, u32 c)
     if (!e) e = gsp_rm_alloc(u->g, c, DEVICE, SUBDEVICE, GSP_SUBDEVICE, &s, sizeof s);
     return e ? refused(u, "the device", e) : 0;
 }
+long gsp_gpu_control(struct gsp_gpu *u, u32 cmd, void *p, u32 size) { return gsp_rm_control(u->g, CLIENT, SUBDEVICE, cmd, p, size); }
 static long ask(struct gsp_gpu *u, u32 cmd, void *p, u32 size) { return gsp_rm_control(u->g, FIRST, SUBDEVICE, cmd, p, size); }
 
-/* what we have to know of the card: the graphics engine's runlist, how many threads it holds, how much state it has */
+/* what we have to know of the card: the engines' runlists, how many threads it holds, how much state it has */
 static int numbers(struct gsp_gpu *u)
 {
     union { struct gsp_engines e; struct gsp_gr_info g; struct gsp_ctx_info c; } *p = calloc(1, sizeof *p);
     u32 gr[58] = {0}, found = 0;
     long e = 0;
     if (!p) return gsp_say(u->g, 0, "no memory");
-    for (u32 base = 0; !found && base < 512; base += 32) {
+    for (int i = 0; i < 10; i++) u->copy[i] = ~0u;
+    for (u32 base = 0; base < 512; base += 32) {
         memset(p, 0, sizeof *p), p->e.base = base;
         if ((e = ask(u, GSP_GET_ENGINES, p, sizeof p->e))) break;
-        for (u32 i = 0; i < p->e.n && i < 32 && !found; i++) if (p->e.e[i].data[2] == GSP_ENGINE_GRAPHICS) u->runlist = p->e.e[i].data[3], found = 1;
+        for (u32 i = 0; i < p->e.n && i < 32; i++) {
+            u32 type = p->e.e[i].data[2], list = p->e.e[i].data[3];
+            if (type == GSP_ENGINE_GRAPHICS && !found) u->runlist = list, found = 1;
+            if (type >= GSP_ENGINE_COPY0 && type < GSP_ENGINE_COPY0 + 10) u->copy[type - GSP_ENGINE_COPY0] = list;
+        }
         if (!p->e.more) break;
     }
     if (e || !found) return free(p), e ? refused(u, "the list of engines", e) : gsp_say(u->g, 0, "the card has no graphics engine");
     memset(p, 0, sizeof *p);
     if ((e = ask(u, GSP_GET_GR_INFO, p, sizeof p->g))) return free(p), refused(u, "the graphics engine's numbers", e);
     for (int i = 0; i < 58; i++) if (p->g.v[0][i].index < 58) gr[p->g.v[0][i].index] = p->g.v[0][i].data;
-    u->sm_version = gr[GR_SM_VERSION], u->warps = gr[GR_WARPS_PER_SM];
+    u->shape = (struct gsp_shape){gr[GR_SM_VERSION], gr[GR_GPCS], gr[GR_TPC_PER_GPC], gr[GR_SM_PER_TPC], gr[GR_WARPS_PER_SM], 0};
     /* local memory: 32 threads a warp, all warps that a TPC holds, all TPCs that there can be */
     u->per_tpc = up((u64)FRAME * 32 * gr[GR_WARPS_PER_SM] * gr[GR_SM_PER_TPC], 0x8000);
     u->local_size = u->per_tpc * gr[GR_GPCS] * gr[GR_TPC_PER_GPC];
-    if (!u->local_size || u->local_size > 1ull << 32 || !u->sm_version) return free(p), gsp_say(u->g, 0, "%u x %u x %u x %u threads", gr[GR_GPCS], gr[GR_TPC_PER_GPC], gr[GR_SM_PER_TPC], gr[GR_WARPS_PER_SM]);
+    if (!u->local_size || u->local_size > 1ull << 32 || !u->shape.sm_version) return free(p), gsp_say(u->g, 0, "%u x %u x %u x %u threads", gr[GR_GPCS], gr[GR_TPC_PER_GPC], gr[GR_SM_PER_TPC], gr[GR_WARPS_PER_SM]);
     memset(p, 0, sizeof *p);
     if ((e = ask(u, GSP_GET_CTX_INFO, p, sizeof p->c))) return free(p), refused(u, "the sizes of the graphics engine's state", e);
     for (int i = 0; i < STATES; i++) {
@@ -118,15 +130,15 @@ static int numbers(struct gsp_gpu *u)
 }
 
 /* A channel in the group (or, without one, under the device: of the address space SPACE), and its memory */
-static int channel(struct gsp_gpu *u, struct queue *q, u32 c, u32 parent, u32 object, int entries, struct gsp_channel *p)
+static int channel(struct gsp_gpu *u, struct gsp_buf *own, struct gsp_ring *r, u32 c, u32 parent, u32 object, int entries, struct gsp_channel *p)
 {
     enum { USERD = PG, RING = 2 * PG, METHODS = RING + ENTRIES * 8 };
-    if (gsp_mem_alloc(u->m, METHODS + u->methods, GSP_VRAM_SEEN, 0, &q->own)) return -1;
-    clear(q->own.cpu, q->own.size);
-    char *cpu = q->own.cpu;
-    u64 at = q->own.seg[0].at;
-    q->ring = (volatile u64 *)(cpu + RING), q->put = (volatile u32 *)(cpu + USERD + USERD_PUT);
-    p->ring = q->own.va + RING, p->entries = (u32)entries;
+    if (gsp_mem_alloc(u->m, METHODS + u->methods, GSP_VRAM_SEEN, 0, own)) return -1;
+    clear(own->cpu, own->size);
+    char *cpu = own->cpu;
+    u64 at = own->seg[0].at;
+    r->ring = (volatile u64 *)(cpu + RING), r->put = (volatile u32 *)(cpu + USERD + USERD_PUT);
+    p->ring = own->va + RING, p->entries = (u32)entries;
     p->instance.at = p->ramfc.at = at, p->instance.size = PG, p->ramfc.size = 0x200;
     p->userd.at = at + USERD, p->userd.size = GSP_USERD;
     p->methods.at = at + METHODS, p->methods.size = u->methods;
@@ -135,9 +147,9 @@ static int channel(struct gsp_gpu *u, struct queue *q, u32 c, u32 parent, u32 ob
     long e = gsp_rm_alloc(u->g, c, parent, object, GSP_GPFIFO_B, p, sizeof *p);
     return e ? refused(u, "a channel", e) : 0;
 }
-static int promote(struct gsp_gpu *u, u32 c, struct gsp_promote *p)
+static int promote(struct gsp_gpu *u, u32 c, u32 of, struct gsp_promote *p)
 {
-    p->engine = GSP_ENGINE_GRAPHICS, p->of = c, p->object = CHANNEL;
+    p->engine = GSP_ENGINE_GRAPHICS, p->of = c, p->object = of;
     long e = gsp_rm_control(u->g, c, SUBDEVICE, GSP_PROMOTE_CTX, p, sizeof *p);
     return e ? refused(u, "the graphics engine's state", e) : 0;
 }
@@ -150,7 +162,8 @@ static int golden(struct gsp_gpu *u)
     struct gsp_vaspace s = {0};
     struct gsp_channel c = {0};
     struct gsp_promote p = {0};
-    struct queue q = {0};
+    struct gsp_ring r;
+    struct gsp_buf own = {0};
     int bad = client(u, FIRST);
     if (bad) return -1;
     long e = gsp_rm_alloc(u->g, FIRST, DEVICE, SPACE, GSP_VASPACE, &s, sizeof s);
@@ -158,7 +171,7 @@ static int golden(struct gsp_gpu *u)
     if ((e = gsp_mem_share(u->m, FIRST, SPACE))) return refused(u, "the firmware's address space", e);
     c.vaspace = SPACE, c.engine = GSP_ENGINE_GRAPHICS, c.cid = 3, c.flags = GSP_CHANNEL_ID(3) | GSP_CHANNEL_PRIVILEGED;
     c.internal = GSP_INTERNAL_KERNEL | GSP_INTERNAL_NO_NOTIFIERS, c.userd_offset[0] = 32 * 8;
-    bad = channel(u, &q, FIRST, DEVICE, CHANNEL, 32, &c);
+    bad = channel(u, &own, &r, FIRST, DEVICE, CHANNEL, 32, &c);
     for (int i = 0; i < STATES && !bad; i++) {
         struct gsp_promoted *t = &p.e[p.n++];
         if ((bad = gsp_mem_alloc(u->m, u->size[i], GSP_VRAM | GSP_WHOLE, 0, &u->state[i]))) break;
@@ -166,25 +179,30 @@ static int golden(struct gsp_gpu *u)
         if (state[i].how & AT) place(t, &u->state[i], u->size[i]);
         if (state[i].how & VA) t->va = u->state[i].va, t->unmapped = 0;
     }
-    if (!bad) bad = promote(u, FIRST, &p);
+    if (!bad) bad = promote(u, FIRST, CHANNEL, &p);
     if (!bad && (e = gsp_rm_alloc(u->g, FIRST, CHANNEL, COMPUTE, GSP_COMPUTE_B, 0, 0))) bad = refused(u, "the golden image", e);
     if (!bad && (e = gsp_rm_alloc(u->g, FIRST, CHANNEL, COPY, GSP_COPY_B, 0, 0))) bad = refused(u, "the golden image's copy engine", e);
     if ((e = gsp_rm_free(u->g, FIRST, 0, FIRST))) { if (!bad) refused(u, "the end of the golden image's channel", e); return -1; } /* (its memory is not given back then) */
     u->first = 0;
     for (int i = 0; i < STATES; i++) if (state[i].how & OWN && u->state[i].size) bad |= gsp_mem_free(u->m, &u->state[i]);
-    if (q.own.size) bad |= gsp_mem_free(u->m, &q.own);
+    if (own.size) bad |= gsp_mem_free(u->m, &own);
     return bad ? -1 : 0;
 }
-static int channels(struct gsp_gpu *u)
+/* our client, its address space, and the group of channels for the graphics engine */
+static int ready(struct gsp_gpu *u)
 {
     struct gsp_vaspace s = {0};
     struct gsp_group g = {0};
     struct gsp_ctxshare x = {0};
-    struct gsp_promote p = {0};
-    u8 on[2] = {1, 0};
     if (client(u, CLIENT)) return -1;
+    struct gsp_sm_order *o = calloc(1, sizeof *o);
+    long e = o ? gsp_gpu_control(u, GSP_GET_SM_ORDER, o, sizeof *o) : 0;
+    if (o) u->shape.sms = o->v[0].sms;
+    free(o);
+    if (!o) return gsp_say(u->g, 0, "no memory");
+    if (e) return refused(u, "the list of SMs", e);
     s.flags = GSP_VASPACE_EXTERNAL, s.base = 0x1000, s.size = 0x1fffffb000000;
-    long e = gsp_rm_alloc(u->g, CLIENT, DEVICE, SPACE, GSP_VASPACE, &s, sizeof s);
+    e = gsp_rm_alloc(u->g, CLIENT, DEVICE, SPACE, GSP_VASPACE, &s, sizeof s);
     if (!e) e = gsp_mem_attach(u->m, CLIENT, DEVICE, SPACE);
     if (e) return refused(u, "our address space", e);
     u->attached = 1;
@@ -193,30 +211,78 @@ static int channels(struct gsp_gpu *u)
     u->group = 1;
     x.vaspace = SPACE, x.flags = 1;
     if ((e = gsp_rm_alloc(u->g, CLIENT, GROUP, SHARE, GSP_CTXSHARE, &x, sizeof x))) return refused(u, "a context", e);
+    return 0;
+}
+/* A channel's engine, once the channel is there. The graphics engine has one state for the whole group: its places are told
+   with the first channel, and the addresses in each one's address space with each. */
+static int engine(struct gsp_gpu *u, u32 chan, int what)
+{
+    struct gsp_promote p = {0};
+    long e;
+    if (what != GSP_KERNELS) return (e = gsp_rm_alloc(u->g, CLIENT, chan, chan + 1, GSP_COPY_B, 0, 0)) ? refused(u, "a copy engine", e) : 0;
+    for (int k = 0; k < STATES && !u->kernels; k++) if (state[k].how & OWN) {
+        if (!u->state[k].size && gsp_mem_alloc(u->m, u->size[k], GSP_VRAM | GSP_WHOLE, 0, &u->state[k])) return -1;
+        place(&p.e[p.n], &u->state[k], u->size[k]), p.e[p.n++].id = (gsp_u16)state[k].id;
+    }
+    if (p.n && promote(u, CLIENT, chan, &p)) return -1;
+    if ((e = gsp_rm_alloc(u->g, CLIENT, chan, chan + 1, GSP_COMPUTE_B, 0, 0))) return refused(u, "the compute engine", e);
+    memset(&p, 0, sizeof p);
+    for (int k = 0; k < STATES; k++) p.e[p.n].va = u->state[k].va, p.e[p.n++].id = (gsp_u16)state[k].id;
+    return promote(u, CLIENT, chan, &p);
+}
+int gsp_run(struct gsp_gpu *u)
+{
+    u8 on[2] = {1, 0};
+    long e = gsp_rm_control(u->g, CLIENT, GROUP, GSP_SCHEDULE, on, sizeof on);
+    return e ? refused(u, "the start of the channels", e) : (u->runs = 1, 0);
+}
+int gsp_ring(struct gsp_gpu *u, int what, struct gsp_ring *r)
+{
+    struct gsp_channel c = {0};
+    struct gsp_ctxshare x = {0};
+    int alone = what >= GSP_COPY0 && what <= GSP_COPY9, bad = 0, there = 0;
+    u32 chan = MADE + 8 * (u32)u->nmade, list = alone ? u->copy[what - GSP_COPY0] : u->runlist, mine = 0;
+    struct gsp_buf *own = &u->made[u->nmade];
+    u8 on[2] = {1, 0};
+    long e = 0;
+    memset(r, 0, sizeof *r);
+    if (!alone && what != GSP_KERNELS && what != GSP_COPIES) return gsp_say(u->g, 0, "no engine %d", what);
+    if (u->nmade == CHANNELS) return gsp_say(u->g, 0, "there are %d channels already", CHANNELS);
+    if (alone && (list == ~0u || list == u->runlist)) return gsp_say(u->g, 0, list == ~0u ? "there is no copy engine %d" : "copy engine %d takes turns with the kernels", what - GSP_COPY0);
+    if (alone) c.vaspace = SPACE, c.engine = (u32)what;
+    else c.ctxshare = SHARE;
+    if (what == GSP_KERNELS && u->kernels) { /* (those of one context would take turns) */
+        x.vaspace = SPACE, x.flags = 1, c.ctxshare = mine = chan + 2;
+        if ((e = gsp_rm_alloc(u->g, CLIENT, GROUP, mine, GSP_CTXSHARE, &x, sizeof x))) return refused(u, "a context", e);
+    }
+    c.internal = GSP_INTERNAL_NO_NOTIFIERS;
+    bad = channel(u, own, r, CLIENT, alone ? DEVICE : GROUP, chan, ENTRIES, &c), there = !bad;
+    if (!bad && alone && (e = gsp_rm_control(u->g, CLIENT, chan, GSP_BIND, &c.engine, 4))) bad = refused(u, "a channel's engine", e);
+    if (!bad) bad = engine(u, chan, what);
+    if (!bad && (e = gsp_rm_control(u->g, CLIENT, chan, GSP_GET_TOKEN, &r->id, 4))) bad = refused(u, "a channel's number", e);
+    if (!bad && alone && (e = gsp_rm_control(u->g, CLIENT, chan, GSP_SCHEDULE_ONE, on, sizeof on))) bad = refused(u, "the start of a channel", e);
+    if (!bad && !alone && u->runs) bad = gsp_run(u);
+    if (!bad) {
+        r->engine = alone ? (u32)what : GSP_ENGINE_GRAPHICS;
+        r->token = r->id | list << 16 | GSP_DOORBELL_RUNLIST; /* (the firmware says only the number) */
+        u->alone[u->nmade++] = (u8)alone, u->kernels += what == GSP_KERNELS;
+        return 0;
+    }
+    /* what there is of it goes again; its memory only if the firmware has let go of the channel */
+    if (there && gsp_rm_free(u->g, CLIENT, alone ? DEVICE : GROUP, chan)) return u->alone[u->nmade++] = (u8)alone, -1;
+    if (mine) gsp_rm_free(u->g, CLIENT, GROUP, mine);
+    gsp_mem_free(u->m, own);
+    return -1;
+}
+/* the two queues */
+static int channels(struct gsp_gpu *u)
+{
     for (int i = 0; i < 2; i++) {
         struct queue *q = &u->q[i];
-        struct gsp_channel c = {0};
-        c.ctxshare = SHARE, c.internal = GSP_INTERNAL_NO_NOTIFIERS;
-        if (channel(u, q, CLIENT, GROUP, i ? CHANNEL2 : CHANNEL, ENTRIES, &c)) return -1;
-        if (i) {
-            if ((e = gsp_rm_alloc(u->g, CLIENT, CHANNEL2, COPY, GSP_COPY_B, 0, 0))) return refused(u, "a copy engine", e);
-        } else {
-            for (int k = 0; k < STATES; k++) if (state[k].how & OWN) {
-                if (gsp_mem_alloc(u->m, u->size[k], GSP_VRAM | GSP_WHOLE, 0, &u->state[k])) return -1;
-                place(&p.e[p.n], &u->state[k], u->size[k]), p.e[p.n++].id = (gsp_u16)state[k].id;
-            }
-            if (promote(u, CLIENT, &p)) return -1;
-            if ((e = gsp_rm_alloc(u->g, CLIENT, CHANNEL, COMPUTE, GSP_COMPUTE_B, 0, 0))) return refused(u, "the compute engine", e);
-            memset(&p, 0, sizeof p);
-            for (int k = 0; k < STATES; k++) p.e[p.n].va = u->state[k].va, p.e[p.n++].id = (gsp_u16)state[k].id;
-            if (promote(u, CLIENT, &p)) return -1;
-        }
-        if ((e = gsp_rm_control(u->g, CLIENT, i ? CHANNEL2 : CHANNEL, GSP_GET_TOKEN, &q->token, 4))) return refused(u, "a channel's number", e);
-        q->token |= u->runlist << 16 | GSP_DOORBELL_RUNLIST; /* (the firmware says only the number) */
-        if (gsp_mem_alloc(u->m, COMMANDS * 4 + PG, GSP_HOST, 0, &q->words)) return -1;
+        if (gsp_ring(u, i ? GSP_COPIES : GSP_KERNELS, &q->r) || gsp_mem_alloc(u->m, COMMANDS * 4 + PG, GSP_HOST, 0, &q->words)) return -1;
         q->cmd = q->words.cpu, q->done = (volatile u64 *)((char *)q->words.cpu + COMMANDS * 4), *q->done = 0;
     }
-    if ((e = gsp_rm_control(u->g, CLIENT, GROUP, GSP_SCHEDULE, on, sizeof on))) return refused(u, "the start of the channels", e);
+    if (gsp_run(u)) return -1;
     u->q[0].on = u->q[1].on = 1;
     return 0;
 }
@@ -268,14 +334,14 @@ static struct queue *begin(struct gsp_gpu *u, int which)
 }
 static void ring(struct gsp_gpu *u, struct queue *q)
 {
-    q->ring[q->at] = GSP_ENTRY(q->words.va + 4ull * q->start, q->pos - q->start);
+    q->r.ring[q->at] = GSP_ENTRY(q->words.va + 4ull * q->start, q->pos - q->start);
     q->at = (q->at + 1) % ENTRIES;
     FENCE();
-    *q->put = q->at;
+    *q->r.put = q->at;
     FENCE();
-    (void)*q->put; /* (read back: it is there before the doorbell, which goes another way) */
+    (void)*q->r.put; /* (read back: it is there before the doorbell, which goes another way) */
     FENCE();
-    u->b->wr(u->b->at, GSP_DOORBELL, q->token);
+    u->b->wr(u->b->at, GSP_DOORBELL, q->r.token);
 }
 static void send(struct gsp_gpu *u, struct queue *q)
 {
@@ -320,7 +386,7 @@ int gsp_launch(struct gsp_gpu *u, const struct gsp_launch *l)
     bank[0x37c / 4] = 0xfffdc0; /* the stack's start: 0x240 below the end of the window */
     if (l->nparams) memcpy(bank + BANK / 4, l->params, l->nparams);
     field(t, 471, 468, 5), field(t, 153, 151, 2), field(t, 149, 144, 0x3f);  /* the version; a grid; its group */
-    field(t, 455, 448, (u->sm_version >> 4 & 0xf0) | (u->sm_version & 15));  /* SASS_VERSION */
+    field(t, 455, 448, (u->shape.sm_version >> 4 & 0xf0) | (u->shape.sm_version & 15));  /* SASS_VERSION */
     field(t, 456, 456, 1), field(t, 457, 457, 1);                            /* no limit of calls; samplers by the header's index */
     field(t, 475, 472, 15), field(t, 625, 624, 3);                           /* caches to forget first; L1_MEMBAR at the end */
     field(t, 158, 158, 1), field(t, 341, 341, 1), field(t, 350, 350, 1);     /* as libcuda's */
@@ -366,26 +432,41 @@ static int set_up(struct gsp_gpu *u)
     return gsp_wait(u, 2000000);
 }
 
-struct gsp_gpu *gsp_open(struct gsp *g)
+struct gsp_gpu *gsp_open_bare(struct gsp *g)
 {
     struct gsp_gpu *u = calloc(1, sizeof *u);
     if (!u) return gsp_say(g, 0, "no memory"), (struct gsp_gpu *)0;
     u->g = g, u->b = gsp_bus(g);
-    if ((u->m = gsp_mem_open(g)) && !golden(u) && !channels(u) && !set_up(u)) return u;
+    if ((u->m = gsp_mem_open(g)) && !golden(u) && !ready(u)) return u;
     gsp_shut(u);
+    return 0;
+}
+struct gsp_gpu *gsp_open(struct gsp *g)
+{
+    struct gsp_gpu *u = gsp_open_bare(g);
+    if (!u || (!channels(u) && !set_up(u))) return u;
+    gsp_shut(u);
+    return 0;
+}
+int gsp_halt(struct gsp_gpu *u)
+{
+    /* the channels first: then nothing uses the address space */
+    if (u->first && gsp_rm_free(u->g, FIRST, 0, FIRST)) return -1;
+    if (u->group && gsp_rm_free(u->g, CLIENT, DEVICE, GROUP)) return -1;
+    for (int i = 0; u->client && i < u->nmade; i++) if (u->alone[i] && gsp_rm_free(u->g, CLIENT, DEVICE, MADE + 8 * (u32)i)) return -1; else u->alone[i] = 0;
+    u->group = 0;
+    if (u->attached && gsp_mem_detach(u->m, CLIENT, DEVICE, SPACE)) return -1;
+    if (u->client && gsp_rm_free(u->g, CLIENT, 0, CLIENT)) return -1;
+    u->first = u->attached = u->client = 0, u->q[0].on = u->q[1].on = 0;
     return 0;
 }
 int gsp_shut(struct gsp_gpu *u)
 {
-    /* the channels first: then nothing uses the memory */
-    if (u->first && gsp_rm_free(u->g, FIRST, 0, FIRST)) return -1;
-    if (u->group && gsp_rm_free(u->g, CLIENT, DEVICE, GROUP)) return -1;
-    if (u->attached && gsp_mem_detach(u->m, CLIENT, DEVICE, SPACE)) return -1;
-    if (u->client && gsp_rm_free(u->g, CLIENT, 0, CLIENT)) return -1;
-    u->first = u->group = u->attached = u->client = 0;
     int bad = 0;
+    if (gsp_halt(u)) return -1;
     for (int i = 0; i < STATES; i++) bad |= gsp_mem_free(u->m, &u->state[i]);
-    for (int i = 0; i < 2; i++) bad |= gsp_mem_free(u->m, &u->q[i].own) | gsp_mem_free(u->m, &u->q[i].words);
+    for (int i = 0; i < u->nmade; i++) bad |= gsp_mem_free(u->m, &u->made[i]);
+    for (int i = 0; i < 2; i++) bad |= gsp_mem_free(u->m, &u->q[i].words);
     bad |= gsp_mem_free(u->m, &u->local) | gsp_mem_free(u->m, &u->slots);
     if (bad) return -1;
     if (u->m) gsp_mem_close(u->m);
@@ -393,3 +474,4 @@ int gsp_shut(struct gsp_gpu *u)
     return 0;
 }
 struct gsp_mem *gsp_gpu_mem(struct gsp_gpu *u) { return u->m; }
+const struct gsp_shape *gsp_gpu_shape(struct gsp_gpu *u) { return &u->shape; }

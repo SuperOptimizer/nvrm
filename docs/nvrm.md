@@ -197,7 +197,9 @@ GB20x only (GeForce RTX 50), the only cards we have to try.
 | 2. memory: page tables, VRAM and GPU addresses | the same: written and tested against the made-up card |
 | 3. channels: compute and copy, the vector-add smoke test | the same (the made-up card knows only the one kernel) |
 | 4. on a real card | to do |
-| 5. the same API as `nvrm.h`, so that mcuda runs on it | to do |
+| 5. the same API as `nvrm.h`, so that mcuda runs on it | the same: `nvrm.h`, and CUDA programs with mcuda, on the made-up card |
+| 6. real work: nwc, mega | to do |
+| 7. more than one process a card | to do |
 
 What happens at a start: the card's own boot is waited for (a reset, if somebody's firmware is still in it); the firmware
 (64 MB) with its page lists, two message queues and the first messages are laid out in memory; the FSP, the card's
@@ -225,7 +227,22 @@ the ring in USERD, and the doorbell; each piece ends with a number written to th
 waited for. We give the firmware no place for notes about errors, so it tells us of each by message: a channel that
 was stopped (nothing mapped at an address, a bad instruction) is said by the next wait, with the address, and is the end of
 the queues, not of the firmware. A launch here is the smallest that does something: 448 bytes of stack a thread, no constants of the program's own. The
-full one is in `nvrm.c`, which step 5 puts on these channels.
+full one is `nvrm.c`'s.
+
+**`nvrm.h` on it** (`own.c`). `nvrm.c` stays what it is: modules, launches, lanes, graphs, all that is commands in a ring. Only
+where it asks the kernel's driver for something, it asks `own.c` if we started the card: what card it is, memory, channels, the doorbell, errors.
+It starts the card itself if there is no `/dev/nvidiactl` and VFIO has a card of NVIDIA's; `NVRM_GSP=1` and `NVRM_GSP=0` say so or forbid it.
+The firmware is in the directory `NVRM_FW`, or `/lib/firmware/nvidia`; a program needs nothing else, and does not see a difference but these:
+- One process has the card, and starts it. Its firmware ends with the process: at `nvrm_close`, or at `exit`. If the process is killed, VFIO takes the card from it
+  (it reaches no memory any more, and is reset), and the next one resets it if it has to.
+- An address is the same for the CPU and the card, as with the kernel's driver. The computer's memory is lent to the card where it is; it has to be locked
+  (`ulimit -l`). It does not go to the child of a fork. Memory of the program's own (`nvrm_host_register`) does, so there a program that forks and then writes
+  to it may, without an I/O MMU, write to another page than the card reads.
+- The card's memory that the CPU sees (`NVRM_VRAM_MAPPED`) is as much as BAR1 is large, less what the page tables and rings take; what does not fit is in the computer's.
+  BAR1 is mapped with writes combined where the system lets us (`resource1_wc`), else one write at a time.
+- The lanes of nvrm are channels of one group, each with a context of its own; copies beside them have copy engines that take no turns with the kernels.
+- When memory is short nobody is waited for: there is nobody else.
+- After an error the card's channels are gone, as with the kernel's driver; `nvrm_close` and a new `nvrm_open` start it again.
 
 **Versions.** 570.144 (linux-firmware) and 570.190 (what tinygrad uses). They differ in one structure and one size (the
 table in `gsp.c`); another version is refused.
@@ -255,8 +272,11 @@ the like have to be in one piece of memory: `sysctl vm.nr_hugepages=8` on Linux.
 - `tests/gsp_check.sh`: every structure's size and fields, and the page tables' entries, against NVIDIA's headers (open-gpu-kernel-modules at both
   versions), the comparisons with tinygrad again, with NVIDIA's firmware too, and `gsp_vadd.h` against
   what `nvrmtool` makes. It needs those sources.
+- `tests/t_own.c`: `nvrm.h`'s functions on the made-up card (`tests/fakevfio.c` puts it in the place of `gsp_vfio.c`; linked before mcuda's library, it runs CUDA programs, too, as far
+  as their kernels are the two that it knows): memory of all kinds, 9000 launches, 8 lanes and 2 copy engines that wait for each other,
+  a graph, errors on each channel, two cards, programs that end, that fork, that use it from several threads.
 - `tests/t_vfio.c`: `gsp_vfio.c` with QEMU's teaching device, which does DMA, and
-  with a device that has memory behind BAR1: under Linux with and without an I/O MMU, and
+  with devices that have memory behind a BAR; memory lent and taken back, parts of the BAR seen elsewhere: under Linux with and without an I/O MMU, and
   under micros.
 
 What only a real card can show: that the FSP accepts it, that the firmware makes a golden image from what we tell it, that its engines find their way through the page tables and run the kernel, that a VFIO reset is enough after a program that died, and the

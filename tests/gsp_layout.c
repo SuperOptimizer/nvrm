@@ -143,7 +143,7 @@ V(GSP_INVALIDATE_BUSY, INV(_TRIGGER, _TRUE));
 SIZE(gsp_static, GspStaticConfigInfo); SIZE(gsp_fb_region, NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO);
 F(gsp_static, nregions, GspStaticConfigInfo, fbRegionInfoParams.numFBRegions); F(gsp_static, region, GspStaticConfigInfo, fbRegionInfoParams.fbRegion); F(gsp_static, fb_length, GspStaticConfigInfo, fb_length);
 F(gsp_static, bus_width, GspStaticConfigInfo, fb_bus_width); F(gsp_static, ram_type, GspStaticConfigInfo, fb_ram_type); F(gsp_static, l2_size, GspStaticConfigInfo, l2_cache_size); F(gsp_static, name, GspStaticConfigInfo, gpuNameString);
-F(gsp_static, client, GspStaticConfigInfo, hInternalClient); F(gsp_static, device, GspStaticConfigInfo, hInternalDevice); F(gsp_static, subdevice, GspStaticConfigInfo, hInternalSubdevice);
+F(gsp_static, gid, GspStaticConfigInfo, gidInfo.data); F(gsp_static, client, GspStaticConfigInfo, hInternalClient); F(gsp_static, device, GspStaticConfigInfo, hInternalDevice); F(gsp_static, subdevice, GspStaticConfigInfo, hInternalSubdevice);
 F(gsp_fb_region, base, NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO, base); F(gsp_fb_region, limit, NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO, limit); F(gsp_fb_region, reserved, NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO, reserved);
 F(gsp_fb_region, protected_, NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO, bProtected);
 
@@ -197,3 +197,9 @@ V(__builtin_offsetof(NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS, bEnable), 0); V(2, size
 V(GSP_DOORBELL, DRF_BASE(NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET) + NV_VIRTUAL_FUNCTION_DOORBELL); V(GSP_DOORBELL_RUNLIST, DRF_DEF(_VIRTUAL_FUNCTION, _DOORBELL, _RUNLIST_DOORBELL, _ENABLE)); V(1 << 16, DRF_NUM(_VIRTUAL_FUNCTION, _DOORBELL, _RUNLIST_ID, 1));
 V(GSP_USERD, sizeof(Nvca6fControl)); V(USERD_PUT, __builtin_offsetof(Nvca6fControl, GPPut));
 V(GSP_ENTRY(0, 3) >> 32, DRF_DEF(CA6F, _GP_ENTRY1, _LEVEL, _SUBROUTINE) | DRF_NUM(CA6F, _GP_ENTRY1, _LENGTH, 3));
+#define T NV2080_CTRL_INTERNAL_STATIC_GR_GET_GLOBAL_SM_ORDER_PARAMS
+SIZE(gsp_sm_order, T); F(gsp_sm_order, v[1], T, globalSmOrder[1]); F(gsp_sm_order, v[1].sms, T, globalSmOrder[1].numSm); V(GSP_GET_SM_ORDER, NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_GLOBAL_SM_ORDER);
+#undef T
+V(GSP_SCHEDULE_ONE, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE); V(2, sizeof(NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS)); V(GSP_BIND, NVA06F_CTRL_CMD_BIND); V(4, sizeof(NVA06F_CTRL_BIND_PARAMS));
+V(GSP_GET_PSTATE, NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE); V(4, sizeof(NV2080_CTRL_PERF_GET_CURRENT_PSTATE_PARAMS));
+V(GSP_ENGINE_COPY0, NV2080_ENGINE_TYPE_COPY0); V(GSP_ENGINE_COPY0 + 9, NV2080_ENGINE_TYPE_COPY9); V(GSP_ENGINE_COPY0, RM_ENGINE_TYPE_COPY0); V(GSP_ENGINE_COPY0 + 9, RM_ENGINE_TYPE_COPY9);

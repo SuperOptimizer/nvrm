@@ -1,9 +1,13 @@
 /* tests/t_vfio.c: gsp_vfio.c on a device that is there, though none of NVIDIA's: QEMU's teaching device (-device edu,
    dma_mask=0xffffffffffff), which copies memory. In a machine with it, under Linux or micros (not part of make test):
-     mcc -static -o t_vfio tests/t_vfio.c; t_vfio PCI-ADDRESS [ANOTHER]
-   ANOTHER: one with memory behind BAR1, which has 0x1 at its start (-device vmxnet3) */
+     mcc -static -o t_vfio tests/t_vfio.c; t_vfio PCI-ADDRESS [ANOTHER [MEMORY]]
+   ANOTHER: one with memory behind BAR1, which has 0x1 at its start (-device vmxnet3);
+   MEMORY: one with memory of the kind that can be written a line at a time behind BAR2 (-device nvme,serial=1,cmb_size_mb=64) */
 #define IOVA_LOW (256ull << 20) /* (its registers take 32 bits at a time: below 4 GB) */
+static int vram_bar = 1;
+#define VRAM_BAR vram_bar
 #include "../gsp_vfio.c"
+#include <sys/wait.h>
 
 #define CHECK(x) do { if (!(x)) { printf("t_vfio: line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 enum { SRC = 0x80, DST = 0x88, COUNT = 0x90, CMD = 0x98, BUF = 0x40000 };
@@ -18,12 +22,81 @@ static int copy(struct gsp_bus *b, gsp_u64 from, gsp_u64 to, gsp_u32 n, gsp_u32 
     }
     return -1;
 }
+/* memory that the program had before, for the card */
+static int lent(struct gsp_bus *b, gsp_u64 in, char *own)
+{
+    static gsp_u64 page[1536], twice[4];
+    char why[256] = "";
+    struct vfio *v = b->at;
+    size_t n = 6 << 20;
+    gsp_u64 left = v->iova.left;
+    char *q = mmap(0, n + BIG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(q != MAP_FAILED);
+    char *p = q + (BIG - (gsp_u64)q % BIG) % BIG + 5 * PG; /* (not at the start of a large page) */
+    n = 4 << 20;
+    madvise(q, 6 << 20, MADV_DONTFORK);
+    for (size_t i = 0; i < n; i += PG) p[i] = (char)(i / PG * 7 + 1);
+    if (b->lend(b->at, p, n, page, why)) return printf("t_vfio: lend: %s\n", why), 1;
+    CHECK(v->noiommu || page[0] % BIG == (gsp_u64)p % BIG);
+    for (int i = 0; i < 1024; i += 37) {
+        CHECK(!copy(b, page[i], BUF, PG, 0) && !copy(b, BUF, in, PG, 1) && own[0] == (char)(i * 7 + 1));
+        own[1] = (char)(i + 3);
+        CHECK(!copy(b, in, BUF, PG, 0) && !copy(b, BUF, page[1023 - i], PG, 1) && p[(1023 - i) * PG + 1] == (char)(i + 3));
+        p[(1023 - i) * PG] = (char)((1023 - i) * 7 + 1);
+    }
+    b->take_back(b->at, p, n);
+    CHECK(v->iova.left == left && p[PG] == 8); /* it is still there for us */
+    p[PG] = 9;
+    CHECK(!b->lend(b->at, p + PG, 4 * PG, twice, why)); /* and can be lent again */
+    CHECK(!copy(b, twice[0], BUF, PG, 0) && !copy(b, BUF, in, PG, 1) && own[0] == 9);
+    b->take_back(b->at, p + PG, 4 * PG);
+    CHECK(v->iova.left == left);
+    munmap(q, (6 << 20) + BIG);
+    CHECK(b->lend(b->at, p, 2 * PG, twice, why) && *why); /* nothing is there */
+    CHECK(v->iova.left == left);
+    printf("t_vfio: memory of the program's\n");
+    return 0;
+}
+/* the card's memory: as a whole, and parts of it where the program wants them */
+static int memory(struct gsp_bus *b, const char *addr)
+{
+    char why[256] = "", *to = (char *)0x3000000000;
+    vram_bar = 2;
+    if (gsp_vfio_open(b, addr, why)) return printf("t_vfio: %s\n", why), 1;
+    size_t n = b->vram_size;
+    volatile gsp_u32 *w = b->vram;
+    CHECK(w && n == 64 << 20);
+    printf("t_vfio: its memory, writes %s\n", b->combined ? "combined" : "one at a time");
+    for (size_t i = 0; i < n / 4; i += 64) w[i] = (gsp_u32)i * 2654435761u;
+    __sync_synchronize();
+    for (size_t i = 0; i < n / 4; i += 64) CHECK(w[i] == (gsp_u32)i * 2654435761u);
+    CHECK(!b->look(b->at, to, 6 << 20, 1 << 20));
+    volatile gsp_u32 *l = (void *)to;
+    for (size_t i = 0; i < 1 << 18; i += 64) CHECK(l[i] == (gsp_u32)(i + (6 << 18)) * 2654435761u);
+    l[5] = 1234, __sync_synchronize();
+    CHECK(w[(6 << 18) + 5] == 1234);
+    CHECK(b->look(b->at, to + PG, 0, PG)); /* something is there already */
+    CHECK(b->look(b->at, to + (2 << 20), n, PG) && b->look(b->at, to + (2 << 20), n - PG, 2 * PG) && b->look(b->at, to + (2 << 20), ~0ull - PG + 1, PG));
+    CHECK(!b->look(b->at, to + (2 << 20), n - PG, PG));
+    CHECK(((volatile gsp_u32 *)(to + (2 << 20)))[0] == (gsp_u32)((n - PG) / 4) * 2654435761u);
+    /* a child lets go of it, and the parent still has it */
+    fflush(stdout);
+    int st = -1, child = fork();
+    if (!child) gsp_vfio_forget(b), _exit(b->at != 0);
+    CHECK(waitpid(child, &st, 0) == child && !st && w[64] == 64 * 2654435761u && l[5] == 1234 && !b->master(b->at, 1) && !b->master(b->at, 0));
+    CHECK(!munmap(to, 1 << 20) && !munmap(to + (2 << 20), PG));
+    gsp_vfio_close(b);
+    if (gsp_vfio_open(b, addr, why)) return printf("t_vfio: again: %s\n", why), 1;
+    CHECK(b->vram && b->vram_size == n);
+    gsp_vfio_close(b);
+    return vram_bar = 1, 0;
+}
 int main(int argc, char **argv)
 {
     static gsp_u64 one[512], many[1024], more[16];
     char why[256] = "";
     struct gsp_bus b;
-    if (argc != 2 && argc != 3) return 2;
+    if (argc < 2 || argc > 4) return 2;
     if (gsp_vfio_open(&b, argv[1], why)) return printf("t_vfio: %s\n", why), 1;
     CHECK(!b.vram && !b.vram_size);
     printf("t_vfio: %s an I/O MMU\n", ((struct vfio *)b.at)->noiommu ? "without" : "with");
@@ -44,6 +117,7 @@ int main(int argc, char **argv)
         CHECK(!copy(&b, one[i], BUF, PG, 0) && !copy(&b, BUF, many[1000 - i * 7], PG, 1));
         CHECK(!memcmp(p + i * PG, q + (1000 - i * 7) * PG, PG));
     }
+    if (lent(&b, one[0], p)) return 1;
     /* and none once it may not */
     CHECK(!b.master(b.at, 0));
     q[0] = 77, copy(&b, BUF, many[0], PG, 1);
@@ -81,12 +155,14 @@ int main(int argc, char **argv)
     gsp_vfio_close(&b);
     if (gsp_vfio_open(&b, argv[1], why)) return printf("t_vfio: again: %s\n", why), 1;
     gsp_vfio_close(&b);
-    if (argc == 3) {
+    if (argc > 2) {
         if (gsp_vfio_open(&b, argv[2], why)) return printf("t_vfio: %s\n", why), 1;
         CHECK(b.vram && b.vram_size == 4096 && *(volatile gsp_u32 *)b.vram == 1 && b.bar[1]);
         gsp_vfio_close(&b);
         printf("t_vfio: BAR1 is there\n");
     }
+    if (argc > 3 && memory(&b, argv[3])) return 1;
+    CHECK(!gsp_vfio_count());
     CHECK(gsp_vfio_open(&b, "#0", why) && strstr(why, "no NVIDIA GPU"));
     CHECK(gsp_vfio_open(&b, "0000:77:00.0", why));
     printf("t_vfio: ok\n");

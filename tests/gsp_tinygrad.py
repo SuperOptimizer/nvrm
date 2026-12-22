@@ -51,7 +51,7 @@ def objects(self): # the first of what init_golden_image does; the rest is about
     dev = self.rpc_rm_alloc(hParent=self.priv_root, hClass=nv_gpu.NV01_DEVICE_0, params=nv_gpu.NV0080_ALLOC_PARAMETERS(hClientShare=self.priv_root))
     sub = self.rpc_rm_alloc(hParent=dev, hClass=nv_gpu.NV20_SUBDEVICE_0, params=nv_gpu.NV2080_ALLOC_PARAMETERS())
     info = self.rpc_rm_control(sub, nv_gpu.NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE, nv_gpu.NV2080_CTRL_FIFO_GET_DEVICE_INFO_TABLE_PARAMS())
-    assert info.numEntries == 2
+    assert info.numEntries == 6
     space, mm, M = self.rpc_rm_alloc(hParent=dev, hClass=nv_gpu.FERMI_VASPACE_A, params=nv_gpu.NV_VASPACE_ALLOCATION_PARAMETERS()), self.nvdev.mm, 1 << 20
     va = mm.alloc_vaddr(512 * M)
     p = nv_gpu.struct_NV90F1_CTRL_VASPACE_COPY_SERVER_RESERVED_PDES_PARAMS(pageSize=512 * M, numLevelsToCopy=3, virtAddrLo=va, virtAddrHi=va + 512 * M - 1)

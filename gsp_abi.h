@@ -124,7 +124,7 @@ struct gsp_levels { gsp_u32 subdevice, subdevice_id; gsp_u64 page, first, last; 
 /* GspStaticConfigInfo: what the GSP found out about the card */
 struct gsp_fb_region { gsp_u64 base, limit, reserved; gsp_u32 performance; gsp_u8 compressed, iso, protected_, black[17]; };
 struct gsp_static {
-    gsp_u8 pad0[344];
+    gsp_u8 pad0[36], gid[256], pad5[52]; /* gid: its UUID, 16 bytes */
     gsp_u32 nregions, pad1;
     struct gsp_fb_region region[16];    /* which parts of its memory there are for others */
     gsp_u8 pad2[104];
@@ -170,7 +170,7 @@ struct gsp_channel {
 #define GSP_CHANNEL_PRIVILEGED (1u << 5)
 #define GSP_CHANNEL_ID(n) (((n) & 7) << 8 | (n) >> 3 << 12 | 1u << 21) /* the caller chooses the channel's number */
 enum { GSP_INTERNAL_KERNEL = 2, GSP_INTERNAL_NO_NOTIFIERS = 1 << 2 | 1 << 4 };
-enum { GSP_ENGINE_GRAPHICS = 1 };       /* NV2080_ENGINE_TYPE_GRAPHICS; computes, too */
+enum { GSP_ENGINE_GRAPHICS = 1, GSP_ENGINE_COPY0 = 9 }; /* NV2080_ENGINE_TYPE_*; graphics computes, too; ten copy engines in a row */
 
 /* NV2080_CTRL_FIFO_GET_DEVICE_INFO_TABLE_PARAMS: what engines there are, and in which runlist */
 struct gsp_engine { gsp_u32 data[16] /* 2: its type, 3: its runlist */, pbdma[2], fault[2], npbdma; char name[16]; };
@@ -180,6 +180,9 @@ struct gsp_engines { gsp_u32 base, n; gsp_u8 more, pad[3]; struct gsp_engine e[3
 struct gsp_gr_info { struct { gsp_u32 index, data; } v[8][58]; };
 enum { GR_SM_VERSION = 0xc, GR_WARPS_PER_SM = 0xd, GR_GPCS = 0x14, GR_TPC_PER_GPC = 0x17, GR_SM_PER_TPC = 0x20, GR_SUBCONTEXTS = 0x2c };
 #define GSP_GET_GR_INFO 0x20800a2au
+/* NV2080_CTRL_INTERNAL_STATIC_GR_GET_GLOBAL_SM_ORDER_PARAMS: which SMs there are, and how many */
+struct gsp_sm_order { struct { gsp_u16 sm[240][6], sms, tpcs; } v[8]; };
+#define GSP_GET_SM_ORDER 0x20800a22u
 /* NV2080_CTRL_INTERNAL_STATIC_GR_GET_CONTEXT_BUFFERS_INFO_PARAMS: the size of each buffer that a context needs */
 struct gsp_ctx_info { struct { gsp_u32 size, align; } v[8][26]; };
 #define GSP_GET_CTX_INFO 0x20800a32u
@@ -196,6 +199,11 @@ enum { GSP_PROMOTE_VRAM = 4 };          /* NV2080_CTRL_GPU_INITIALIZE_CTX_APERTU
 /* NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN: one number; NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS: enable, skip */
 #define GSP_GET_TOKEN 0xc36f0108u
 #define GSP_SCHEDULE 0xa06c0101u
+/* the same for a channel without a group, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE; and which engine it is for, NVA06F_CTRL_CMD_BIND */
+#define GSP_SCHEDULE_ONE 0xa06f0103u
+#define GSP_BIND 0xa06f0104u
+/* NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE: a bit */
+#define GSP_GET_PSTATE 0x20802068u
 
 /* NV_VIRTUAL_FUNCTION_DOORBELL: the channel's number, its runlist << 16, and that (RUNLIST_DOORBELL) */
 #define GSP_DOORBELL 0xbb0090u

@@ -1,10 +1,10 @@
 #!/bin/sh
-# tests/gsp_check.sh: the start of a card's firmware its memory and its channels (gsp.c, gsp_mem.c, gsp_chan.c) against others' work, which has to be there:
+# tests/gsp_check.sh: the start of a card's firmware, its memory and its channels (gsp.c, gsp_mem.c, gsp_chan.c) against others' work, which has to be there:
 #   OGK="DIR..."      open-gpu-kernel-modules at 570.144, 570.190 or both: the structures (gsp_abi.h) are NVIDIA's, and
 #                     so are the sizes in gsp.c's table
 #   TINYGRAD=DIR      its start of the same card, with made-up firmware (which must give tests/gsp_tinygrad.txt and gsp_golden.txt) and
 #   FW="DIR..."       with NVIDIA's (scripts/firmware.sh DIR)
-#   NVRMTOOL=FILE     nvrmtool: gsp_vadd.h is what it makes of t/vadd.ptx
+#   NVRMTOOL=FILE     nvrmtool: gsp_vadd.h and tests/vadd_cubin.h are what it makes of t/vadd.ptx
 # Without one of them, that part is left out, and it says so. CC: for NVIDIA's headers (gcc or clang).
 cd "$(dirname "$0")/.." || exit 2
 CC=${CC:-gcc}

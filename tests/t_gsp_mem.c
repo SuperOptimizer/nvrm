@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 typedef gsp_u8 u8;
 typedef gsp_u32 u32;
@@ -262,6 +263,60 @@ static void by_hand(const char *dir)
 }
 
 /* ---- the address space that the firmware manages; the one that it does not ---- */
+/* memory of the caller's, at the address it has for the CPU; and the card's at another place, too */
+static void lent(const char *dir)
+{
+    static const u64 at[][2] = {{0, PG}, {PG, 7 * PG}, {3 * PG, 2 * MB}, {0, 2 * MB}, {2 * MB, 6 * MB}, {2 * MB - PG, 4 * MB + 5 * PG}, {0, 16 * MB}, {64 << 10, 64 << 10}};
+    struct card c;
+    if (begin(&c, dir, 4096, 256, 0, 0)) return;
+    char *room = mmap(0, 20 * MB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), *p = room + (-(size_t)room & (2 * MB - 1)), *q = p + 16 * MB;
+    struct gsp_buf b, d;
+    CHECK(room != MAP_FAILED, "memory for the test");
+    for (size_t i = 0; i < 2 * sizeof at / sizeof *at; i++) {
+        const u64 *a = at[i % 8], va = (size_t)p + a[0] + (i < 8 ? 0 : 0x100000000ull + PG); /* (the second time at another address) */
+        nothing(&c, va, a[1]);
+        CHECK(!gsp_mem_lend(c.m, p + a[0], a[1], va, &b), "lend %zu: %s", i, gsp_why(c.g));
+        CHECK(b.va == va && b.size == a[1] && b.cpu == p + a[0] && b.kind == GSP_LENT, "lent %zu", i);
+        for (u64 o = 0; o < a[1]; o += PG) {
+            int host = 0;
+            u64 page, x = fake_look(c.f, va + o, &host, &page);
+            if (x == ~0ull || !host || fake_at(c.f, x) != p + a[0] + o) { CHECK(0, "lent %zu: +0x%llx is elsewhere", i, o); break; }
+            if (i == 6) CHECK(page == 2 * MB, "a page of %llu", page);
+        }
+        if (i % 3) CHECK(gsp_mem_lend(c.m, p + a[0], PG, va, &d) == -1 && strstr(gsp_why(c.g), "are not free"), "twice: %s", gsp_why(c.g));
+        CHECK(!gsp_mem_free(c.m, &b), "free: %s", gsp_why(c.g)), nothing(&c, va, a[1]);
+    }
+    CHECK(gsp_mem_lend(c.m, p + 1, PG, 0x3000000000, &b) == -1 && gsp_mem_lend(c.m, p, PG + 8, 0x3000000000, &b) == -1 && gsp_mem_lend(c.m, p, 0, 0x3000000000, &b) == -1 && gsp_mem_lend(c.m, p, PG, 0x3000000010, &b) == -1, "parts of pages");
+    CHECK(gsp_mem_lend(c.m, p, PG, GSP_VA_ITS + 5 * PG, &b) == -1 && strstr(gsp_why(c.g), "are not free"), "the firmware's addresses: %s", gsp_why(c.g));
+    fake_set(c.f, "full", 4);
+    CHECK(gsp_mem_lend(c.m, p, 4 * PG, (size_t)p, &b) == -1 && strstr(gsp_why(c.g), "of the computer's memory: none"), "no more: %s", gsp_why(c.g));
+    fake_set(c.f, "full", 0);
+    int pages = fake_get(c.f, "pages"), n = 0;
+    CHECK(!gsp_mem_lend(c.m, p, 4 * PG, (size_t)p, &b) && fake_get(c.f, "pages") == pages + 4 && !gsp_mem_free(c.m, &b) && fake_get(c.f, "pages") == pages, "then: %s", gsp_why(c.g));
+    static struct gsp_buf all[600]; /* no room for page tables: it is not lent, then */
+    for (u64 k = 4096 * MB; k >= PG; k /= 2) while (n < 600 && !gsp_mem_alloc(c.m, k, GSP_VRAM, 0x5000000000 + ((u64)n << 33), &all[n])) n++;
+    while (n > 0 && n < 600 && !gsp_mem_alloc(c.m, PG, GSP_VRAM, all[0].va + all[0].size + (u64)n * PG, &all[n])) n++; /* (what the last tries had for tables) */
+    int k = 0; /* (there are some tables in reserve) */
+    while (n < 600 && !gsp_mem_lend(c.m, p + k * 4 * PG, 4 * PG, 0x700000000000 + ((u64)k << 30), &all[n])) n++, k++;
+    CHECK(n < 600 && k > 0 && strstr(gsp_why(c.g), "memory") && fake_get(c.f, "pages") == pages + 4 * k, "without room for tables: %d, %d, %s", n, k, gsp_why(c.g));
+    CHECK(gsp_mem_lend(c.m, p + k * 4 * PG, 4 * PG, 0x700000000000 + ((u64)k << 30), &b) == -1 && fake_get(c.f, "pages") == pages + 4 * k, "and again: %s", gsp_why(c.g));
+    while (n) CHECK(!gsp_mem_free(c.m, &all[--n]), "free: %s", gsp_why(c.g));
+    CHECK(!gsp_mem_lend(c.m, p, 4 * PG, 0x700000000000 + ((u64)k << 30), &b) && !gsp_mem_free(c.m, &b), "with it: %s", gsp_why(c.g));
+    /* the card's: what is written at one place is there at the other, and nothing beside it */
+    CHECK(!gsp_mem_alloc(c.m, 3 * PG, GSP_VRAM_SEEN, 0, &d) && !gsp_mem_alloc(c.m, 100 << 10, GSP_VRAM_SEEN, 0x2000000000, &b), "seen: %s", gsp_why(c.g));
+    munmap(q, b.size);
+    CHECK(b.size == gsp_mem_size(100 << 10) && b.size == 128 << 10 && gsp_mem_size(1) == PG && gsp_mem_size(9 * MB) == 10 * MB, "sizes");
+    CHECK(!gsp_mem_look(c.m, &b, q), "look: %s", gsp_why(c.g));
+    memset(b.cpu, 1, b.size), memset(d.cpu, 2, d.size), memset(q, 3, b.size);
+    for (u64 i = 0; i < b.size; i += 511) if (((char *)b.cpu)[i] != 3) { CHECK(0, "it is somewhere else at +0x%llx", i); break; }
+    CHECK(((char *)d.cpu)[0] == 2 && ((char *)d.cpu)[d.size - 1] == 2, "it is where something else is");
+    CHECK(gsp_mem_look(c.m, &b, q + PG) == -1 && strstr(gsp_why(c.g), "not to be had"), "where something is: %s", gsp_why(c.g));
+    munmap(q, b.size);
+    CHECK(!gsp_mem_free(c.m, &b) && !gsp_mem_free(c.m, &d) && !gsp_mem_alloc(c.m, PG, GSP_VRAM, 0, &b), "free");
+    CHECK(gsp_mem_look(c.m, &b, q) == -1 && strstr(gsp_why(c.g), "does not see it"), "what the CPU does not see: %s", gsp_why(c.g));
+    CHECK(!gsp_mem_free(c.m, &b), "free");
+    munmap(room, 20 * MB), end(&c, 1);
+}
 static void spaces(const char *dir)
 {
     struct card c;
@@ -360,6 +415,7 @@ int memory(const char *dir)
     ranges(), SAY("which parts are free");
     many(dir, 4096, 256, 0, 0), many(dir, 3000, 3000, 0, 1), many(dir, 3500, 64, 1, 1), SAY("buffers of all kinds and sizes");
     by_hand(dir), spaces(dir), SAY("pages, one by one");
+    lent(dir), SAY("somebody else's, and the card's twice");
     trouble(dir), SAY("none left, or none at all");
     return bad;
 }

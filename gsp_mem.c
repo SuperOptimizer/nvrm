@@ -22,7 +22,7 @@ typedef gsp_u32 u32;
 typedef gsp_u64 u64;
 enum { PG = 4096, BIG = 64 << 10, HUGE_ = 2 << 20, LEVELS = 7 };
 #define VAST (512ull << 20)
-#define VA_LOW 0x1000000000ull   /* 64 GB: where addresses of our choice start */
+#define VA_LOW 0x200000000ull    /* 8 GB: where addresses of our choice start (nvrm.c's: from 64 GB on) */
 #define VA_END (1ull << 47)      /* and end: as far as the CPU's go */
 static const u8 shift[LEVELS] = {56, 47, 38, 29, 21, 16, 12};
 static const int count[LEVELS] = {2, 512, 512, 512, 256, 32, 512};
@@ -263,6 +263,7 @@ static int add(struct gsp_buf *b, u64 at, u64 size) /* a piece more */
 static void drop(struct gsp_mem *m, struct gsp_buf *b) /* the memory of a buffer that is not mapped */
 {
     if (b->kind == GSP_HOST) m->b->dma_free(m->b->at, b->cpu, b->size);
+    else if (b->kind == GSP_LENT) m->b->take_back(m->b->at, b->cpu, b->size);
     else for (int i = 0; i < b->nseg; i++) ranges_give(&m->vram, b->seg[i].at, b->seg[i].size);
     free(b->seg), memset(b, 0, sizeof *b);
 }
@@ -287,6 +288,38 @@ static int vram(struct gsp_mem *m, struct gsp_buf *b, u64 page, int whole, int s
     if (seen) b->cpu = (char *)(size_t)m->b->vram + b->seg[0].at;
     return 0;
 }
+/* Large pages: fewer translations for the card to look up. 2 MB if that wastes no more than a quarter. */
+static u64 page_for(u64 size) { return size >= HUGE_ && (((size + HUGE_ - 1) & ~(u64)(HUGE_ - 1)) - size) * 4 <= size ? HUGE_ : size >= BIG ? BIG : PG; }
+u64 gsp_mem_size(u64 size) { return (size + page_for(size) - 1) & ~(page_for(size) - 1); }
+static int pieces(struct gsp_buf *b, const u64 *page) /* what is one after the other is one */
+{
+    for (u64 i = 0; i < b->size / PG; i++) if (add(b, page[i], PG)) return -1;
+    return 0;
+}
+int gsp_mem_lend(struct gsp_mem *m, void *p, u64 size, u64 va, struct gsp_buf *b)
+{
+    char why[256] = "";
+    memset(b, 0, sizeof *b);
+    if (!size || (size | va | (size_t)p) % PG || size > 1ull << 46) return no(m, "no memory of %llu bytes", size);
+    if (ranges_take(&m->va, va, size)) return no(m, "the addresses from 0x%llx are not free", va);
+    u64 *page = malloc((size_t)(size / PG) * sizeof *page);
+    int bad = !page || m->b->lend(m->b->at, p, (size_t)size, page, why);
+    if (bad) gsp_say(m->g, 0, "%llu KB of the computer's memory: %.200s", size >> 10, page ? why : "no memory");
+    else {
+        b->size = size, b->kind = GSP_LENT, b->cpu = p, b->va = va;
+        if ((bad = pieces(b, page))) no(m, "no memory", 0);
+        else bad = gsp_map(m, va, b->seg, b->nseg, 1);
+        if (bad) drop(m, b);
+    }
+    free(page);
+    if (bad) ranges_give(&m->va, va, size), memset(b, 0, sizeof *b);
+    return bad ? -1 : 0;
+}
+int gsp_mem_look(struct gsp_mem *m, const struct gsp_buf *b, void *where)
+{
+    if (b->kind != GSP_VRAM_SEEN) return no(m, "the CPU does not see it", 0);
+    return m->b->look(m->b->at, where, b->seg[0].at, (size_t)b->size) ? no(m, "the card's memory is not to be had at 0x%llx", (size_t)where) : 0;
+}
 int gsp_mem_alloc(struct gsp_mem *m, u64 size, int kind, u64 va, struct gsp_buf *b)
 {
     int whole = kind & GSP_WHOLE || kind == GSP_VRAM_SEEN;
@@ -294,16 +327,14 @@ int gsp_mem_alloc(struct gsp_mem *m, u64 size, int kind, u64 va, struct gsp_buf 
     memset(b, 0, sizeof *b);
     if (!size || size > 1ull << 46 || (kind & ~GSP_WHOLE) > GSP_HOST) return no(m, "no memory of %llu bytes", size);
     kind &= ~GSP_WHOLE;
-    /* Large pages: fewer translations for the card to look up. 2 MB if that wastes no more than a quarter. */
-    u64 page = size >= HUGE_ && (((size + HUGE_ - 1) & ~(u64)(HUGE_ - 1)) - size) * 4 <= size ? HUGE_ : size >= BIG ? BIG : PG, align = page;
+    u64 page = page_for(size), align = page;
     if (kind == GSP_HOST) page = PG;
     b->size = size = (size + page - 1) & ~(page - 1), b->kind = kind;
     if (size >= VAST) align = VAST;
     if (kind == GSP_HOST) {
         u64 *p = malloc((size_t)(size / PG) * sizeof *p);
         if (!p || !(b->cpu = m->b->dma(m->b->at, (size_t)size, 0, p, why))) return free(p), memset(b, 0, sizeof *b), gsp_say(m->g, 0, "%llu KB of the computer's memory: %.200s", size >> 10, p ? why : "no memory");
-        int bad = 0;
-        for (u64 i = 0; i < size / PG && !bad; i++) bad = add(b, p[i], PG);
+        int bad = pieces(b, p);
         free(p);
         if (bad) return drop(m, b), no(m, "no memory", 0);
     } else if (vram(m, b, page, whole, kind == GSP_VRAM_SEEN)) return drop(m, b), -1;

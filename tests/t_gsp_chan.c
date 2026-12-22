@@ -16,7 +16,7 @@ struct at { struct fake *f; struct gsp *g; struct gsp_gpu *u; struct gsp_mem *m;
 static int start(struct at *t, const char *dir, const char *set, u32 v)
 {
     memset(t, 0, sizeof *t);
-    t->f = fake_new(), fake_set(t->f, "vram", 16384), fake_code(t->f, vadd_code);
+    t->f = fake_new(), fake_set(t->f, "vram", 16384), fake_code(t->f, vadd_code, sizeof vadd_code, FAKE_VADD);
     if (set) fake_set(t->f, set, v);
     fake_bus(t->f, &t->b);
     if (!(t->g = gsp_start(&t->b, dir, t->why))) return printf("FAIL start: %s\n", t->why), bad++, -1;
@@ -161,6 +161,65 @@ static void wrong(const char *dir)
         end(&t);
     }
 }
+/* The channels that nvrm.c fills itself: as many as there can be, what of them there is not, and work on each */
+static int say_done(struct at *t, struct gsp_ring *r, struct gsp_buf *b, u32 v) /* the channel writes v at the end of b */
+{
+    u32 *w = b->cpu, n = 0, *to = (u32 *)((char *)b->cpu + 4096);
+    u64 va = b->va + 4096;
+    int copies = r->engine != 1;
+    if (copies || v & 1) w[n++] = 2u << 28 | 1 << 16 | (copies ? 4 : 1) << 13, w[n++] = copies ? GSP_COPY_B : GSP_COMPUTE_B; /* (its engine) */
+    w[n++] = 2u << 28 | 5 << 16 | 0x5c >> 2, w[n++] = (u32)va, w[n++] = (u32)(va >> 32), w[n++] = v, w[n++] = 0, w[n++] = 1 | 1 << 20 | 1 << 24;
+    u32 at = *r->put;
+    r->ring[at] = GSP_ENTRY(b->va, n), *r->put = at + 1;
+    t->b.wr(t->b.at, GSP_DOORBELL, r->token);
+    return *to != v;
+}
+static void rings(const char *dir)
+{
+    struct at t;
+    struct gsp_buf b;
+    struct gsp_ring r[33];
+    if (start(&t, dir, 0, 0)) return;
+    t.u = gsp_open_bare(t.g);
+    CHECK(t.u, "bare: %s", gsp_why(t.g));
+    if (t.u) {
+        const struct gsp_shape *s = gsp_gpu_shape(t.u);
+        CHECK(s->sm_version == 0xa04 && s->gpcs == 3 && s->tpc_per_gpc == 5 && s->sm_per_tpc == 2 && s->warps_per_sm == 24 && s->sms == 26, "%u SMs", s->sms);
+        t.m = gsp_gpu_mem(t.u);
+        CHECK(!gsp_mem_alloc(t.m, 8192, GSP_HOST, 0, &b), "memory");
+        CHECK(gsp_ring(t.u, 2, &r[0]) == -1 && strstr(gsp_why(t.g), "no engine 2"), "2: %s", gsp_why(t.g));
+        CHECK(gsp_ring(t.u, GSP_COPY0 + 1, &r[0]) == -1 && strstr(gsp_why(t.g), "takes turns"), "10: %s", gsp_why(t.g));
+        CHECK(gsp_ring(t.u, GSP_COPY9, &r[0]) == -1 && strstr(gsp_why(t.g), "no copy engine 9"), "18: %s", gsp_why(t.g));
+        int n = 0, objects = fake_get(t.f, "objects");
+        fake_set(t.f, "fault", FAKE_NO_CHANNEL);
+        CHECK(gsp_ring(t.u, GSP_KERNELS, &r[0]) == -1 && fake_get(t.f, "objects") == objects, "a channel that there is not: %s", gsp_why(t.g));
+        fake_set(t.f, "fault", 0);
+        static const int what[] = {GSP_KERNELS, GSP_COPIES, GSP_COPY0 + 2, GSP_KERNELS, GSP_KERNELS, GSP_COPY0 + 4, GSP_COPY0 + 2};
+        for (; n < 7; n++) {
+            CHECK(!gsp_ring(t.u, what[n], &r[n]), "ring %d: %s", n, gsp_why(t.g));
+            if (n == 2) CHECK(!say_done(&t, &r[n], &b, 77), "a copy engine by itself does nothing");
+            if (n == 3) {
+                CHECK(!gsp_run(t.u), "run: %s", gsp_why(t.g)); /* the later ones run at once */
+                CHECK(!say_done(&t, &r[0], &b, 1) && !say_done(&t, &r[3], &b, 3), "the kernels' channels do nothing");
+            }
+            for (int i = 0; i < n; i++) CHECK(r[i].token != r[n].token && r[i].ring != r[n].ring, "channels %d and %d are one", i, n);
+        }
+        for (int i = 4; i < 7; i++) CHECK(!say_done(&t, &r[i], &b, 11 + 2 * (u32)i), "channel %d does nothing", i);
+        CHECK(r[2].engine == 11 && r[5].engine == 13 && r[0].engine == 1 && r[1].engine == 1, "engines");
+        fake_set(t.f, "fault", FAKE_NO_CHANNEL), objects = fake_get(t.f, "objects");
+        CHECK(gsp_ring(t.u, GSP_KERNELS, &r[n]) == -1 && fake_get(t.f, "objects") == objects, "its context is left: %d", fake_get(t.f, "objects") - objects);
+        u64 left, all, now;
+        gsp_mem_left(t.m, &left, &all), fake_set(t.f, "fault", FAKE_NO_COMPUTE);
+        CHECK(gsp_ring(t.u, GSP_KERNELS, &r[n]) == -1 && strstr(gsp_why(t.g), "the compute engine") && fake_get(t.f, "objects") == objects, "the channel is left: %s", gsp_why(t.g));
+        gsp_mem_left(t.m, &now, &all);
+        CHECK(now == left, "%llu bytes are left", left - now);
+        fake_set(t.f, "fault", 0);
+        for (; n < 32; n++) CHECK(!gsp_ring(t.u, GSP_COPIES, &r[n]), "ring %d: %s", n, gsp_why(t.g));
+        CHECK(gsp_ring(t.u, GSP_COPIES, &r[n]) == -1 && strstr(gsp_why(t.g), "32 channels already"), "33: %s", gsp_why(t.g));
+        CHECK(!gsp_halt(t.u) && !gsp_mem_free(t.m, &b) && !gsp_halt(t.u), "halt: %s", gsp_why(t.g));
+    }
+    end(&t);
+}
 /* What goes wrong while they are made, and a card that does nothing: all is given back, and the firmware can be stopped */
 static void faults(const char *dir)
 {
@@ -209,7 +268,7 @@ int channels(const char *dir)
 {
     works(dir, 0, 0), works(dir, "slow", 1), works(dir, "late", 1), works(dir, "scatter", 1), works(dir, "regions", 1), works(dir, "many", 1), works(dir, "window", 64);
     many(dir, 0), many(dir, 1);
-    wrong(dir), faults(dir);
-    if (!bad) printf("ok t_gsp: channels: copies and a kernel, one after the other; 11 launches that are none; 6 errors that stop them; 4 failures and no memory on the way\n");
+    wrong(dir), faults(dir), rings(dir);
+    if (!bad) printf("ok t_gsp: channels: copies and a kernel, one after the other; 11 launches that are none; 6 errors that stop them; 4 failures and no memory on the way; 32 channels of three kinds\n");
     return bad;
 }
