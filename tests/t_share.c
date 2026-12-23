@@ -18,9 +18,9 @@ typedef nvrm_u64 u64;
 static int bad;
 #define CHECK(c, ...) ((c) ? (void)0 : (void)(printf("FAIL %s:%d: ", __FILE__, __LINE__), printf(__VA_ARGS__), printf("\n"), bad++))
 static char why[256];
-static unsigned window = 256;
+static unsigned window = 256, size = 16384;
 static volatile int *flag; /* for all processes */
-static void fresh(struct fake *f, int n) { (void)n, fake_set(f, "window", window); }
+static void fresh(struct fake *f, int n) { (void)n, fake_set(f, "window", window), fake_set(f, "vram", size); }
 static u64 ms(void)
 {
     struct timespec t;
@@ -39,6 +39,7 @@ static void start(void)
     share_path("#0", path, sizeof path), unlink(path);
     fflush(stdout), flag[0] = 0;
     if (!(server = fork())) {
+        bad = 0;
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         signal(SIGTERM, ended);
         int r = serve("#0", getenv("NVRM_FW"), &end, 0, why);
@@ -137,7 +138,7 @@ static struct own *look(u64 *left, int *objects) /* what is free of the card's m
     u64 all;
     struct own *o = own_open(0, why);
     CHECK(o, "open: %s", why);
-    if (o) own_left(o, &all, left), CHECK(own_shared(o) && all > 15ull << 30, "%llu bytes", all);
+    if (o) own_left(o, &all, left), CHECK(own_shared(o) && all > (u64)size - size / 16 - 300 << 20, "%llu bytes", all);
     usleep(5000);
     if (objects) *objects = fakevfio_look(0);
     return o;
@@ -352,7 +353,7 @@ static void talk(void) /* who asks nonsense is told so, or thrown out */
     CHECK((m = own_alloc(o, GSP_VRAM_SEEN, 4096, 0x5000000000, why)) && !own_alloc(o, GSP_HOST, 4096, 0x5000000000, why) && strstr(why, "not free"), "twice: %s", why);
     memset((void *)0x5000000000, 1, 4096);
     CHECK(!own_free(o, m, why) && own_alloc(o, GSP_HOST, 4096, 0x5000000000, why), "and again: %s", why);
-    void *p = mmap((void *)0x5100000000, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *p = mmap((void *)0x5100000000, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     for (int kind = GSP_VRAM_SEEN; kind <= GSP_HOST; kind++) CHECK(p == (void *)0x5100000000 && !own_alloc(o, kind, 4096, 0x5100000000, why) && strstr(why, "something is there") + !!strstr(why, "File exists"), "where something is: %s", why);
     munmap(p, 4096);
     CHECK((m = own_alloc(o, GSP_HOST, 4096, 0x5100000000, why)) && !own_free(o, m, why), "and then: %s", why);
@@ -361,8 +362,9 @@ static void talk(void) /* who asks nonsense is told so, or thrown out */
     own_close(o);
 }
 
-int main(void)
+int main(int argc, char **argv) /* [MB]: the card's memory; for a system that has as much itself, if it does not leave out of a file what nobody has written */
 {
+    if (argc > 1) size = (unsigned)atoi(argv[1]);
     char dir[] = "/tmp/t_share.XXXXXX", path[100];
     flag = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (!mkdtemp(dir) || firmware(dir, "570.190")) return printf("FAIL t_share: no room in /tmp\n"), 1;
@@ -371,7 +373,7 @@ int main(void)
     dup2(f, 2); /* (what nvrm says by itself: memory that is refused is meant to be) */
 #define DO(what, name) { int was = bad; what; printf("%s t_share: " name "\n", bad > was ? "FAIL" : "ok"), fflush(stdout); }
     for (int flat = 0; flat < 2; flat++) {
-        window = flat ? 256 : 16384, fakevfio_new = fresh, fakevfio_share(flat);
+        window = flat ? 256 : size, fakevfio_new = fresh, fakevfio_share(flat);
         printf("-- %s I/O MMU, the CPU sees %u MB\n", flat ? "without an" : "with an", window);
         start();
         DO(talk(), "what is refused")

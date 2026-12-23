@@ -290,7 +290,8 @@ the like have to be in one piece of memory: `sysctl vm.nr_hugepages=8` on Linux.
   microcuda's `tests/gsp/card.c`, which gives it mcuda's CPU engine for their kernels' PTX: their results are then the engine's, not our machine code's): memory of all kinds, 9000 launches, 8 lanes and 2 copy engines that wait for each other,
   a graph, errors on each channel, programs that somebody else runs on the card's memory (`fake_runner`, `fake_mirror`), two cards, programs that end, that fork, that use it from several threads.
 - `tests/t_share.c`: a server and up to eight other processes on the made-up card, with and without an I/O MMU: six at once with memory of all kinds at the same addresses, errors on each kind of
-  channel beside programs that go on, programs that are killed while they work (and leave neither memory nor objects behind), one that waits for memory, one that forks, the end of the firmware and of the server.
+  channel beside programs that go on, programs that are killed while they work (and leave neither memory nor objects behind), one that waits for memory, one that forks, the end of the firmware and of the server. With an argument the card is smaller
+  (`t_share 1024`, in MB, the least), which is how it has run inside micros, where a file in memory that is mapped shared takes all of its size.
 - `tests/t_vfio.c`: `gsp_vfio.c` with QEMU's teaching device, which does DMA, and
   with devices that have memory behind a BAR; memory lent and taken back, parts of the BAR seen elsewhere: under Linux with and without an I/O MMU, and
   under micros.

@@ -15,18 +15,19 @@ int fakevfio_count = 1, fakevfio_bad, fakevfio_forgot, fakevfio_left;
 struct fake *fakevfio_card[4];
 void (*fakevfio_new)(struct fake *f, int n);
 
-/* What clients give the card of their own: here and in all processes that were forked since fakevfio_share. A client puts a
-   file in the place of its memory, and the card's process has that, too. */
-enum { MOST = 4096, PG = 4096 };
+/* What clients give the card of their own: here and in all processes that were forked since fakevfio_share. A client puts pages of a
+   file in the place of its memory, and the card's process has all of that file. */
+enum { MOST = 4096, PG = 4096, PAGES = 32768 };
 static struct common {
     int flat;                                    /* there is no I/O MMU */
     volatile u32 trouble;                        /* what goes wrong with the card (enum fake_fault), once */
     volatile int get[4];                         /* (for fakevfio_look) */
     volatile int lock;
     u32 next;                                    /* the first page that was never used (without an I/O MMU) */
-    struct lent { volatile int used; int pid, fd; u32 serial; u64 page, n; } lent[MOST];
+    struct lent { volatile int used; int pid; u64 page, n, at; } lent[MOST];
 } *all;
-static struct { u32 serial; char *p; u64 n; } here[MOST];
+static char *pages;
+static int pages_file;
 static volatile u32 *door;
 static int door_file = -1;
 static u64 room_at;
@@ -34,49 +35,40 @@ static struct { u64 at, n; } back[64]; /* addresses that came back: they are giv
 void fakevfio_share(int flat)
 {
     if (!all && (all = mmap(0, sizeof *all, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0)) == MAP_FAILED) perror("fakevfio"), exit(2);
-    all->flat = flat;
+    if (!pages && ((pages_file = memfd_create("lent", MFD_CLOEXEC)) < 0 || ftruncate(pages_file, (off_t)PAGES * PG)
+        || (pages = mmap(0, (size_t)PAGES * PG, PROT_READ | PROT_WRITE, MAP_SHARED, pages_file, 0)) == MAP_FAILED)) perror("fakevfio"), exit(2);
+    memset(all, 0, sizeof *all), all->flat = flat;
 }
 static void lock(void) { while (__sync_lock_test_and_set(&all->lock, 1)) usleep(10); }
 static void unlock(void) { __sync_lock_release(&all->lock); }
 static char *page(u64 n)
 {
-    static char nowhere[PG];
     static int last;
     for (int k = 0, i = last; k < MOST; k++, i = (i + 1) % MOST) {
         struct lent *l = &all->lent[i];
-        if (!l->used || n < l->page || n >= l->page + l->n) continue;
-        if (here[i].serial != l->serial) {
-            char path[64];
-            if (here[i].p) munmap(here[i].p, here[i].n);
-            here[i].p = 0, here[i].serial = l->serial;
-            snprintf(path, sizeof path, "/proc/%d/fd/%d", l->pid, l->fd);
-            int f = open(path, O_RDWR | O_CLOEXEC);
-            void *p = f >= 0 ? mmap(0, l->n * PG, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0) : MAP_FAILED;
-            if (f >= 0) close(f);
-            if (p != MAP_FAILED) here[i].p = p, here[i].n = l->n * PG;
-        }
-        last = i;
-        return here[i].p ? here[i].p + (n - l->page) * PG : nowhere; /* (its process has ended: the real one's pages are still there) */
+        if (l->used && n >= l->page && n < l->page + l->n) return last = i, pages + (l->at + n - l->page) * PG; /* (they stay when its process ends, as the real one's do) */
     }
     return 0;
 }
 static int give(void *p, u64 size, u64 at) /* at: 0: anywhere; how: 0, 1: something is there, -1 */
 {
-    int f = memfd_create("lent", MFD_CLOEXEC), i, bad = 0;
-    if (f < 0 || ftruncate(f, (off_t)size) || pwrite(f, p, size, 0) != (ssize_t)size) return close(f), -1;
+    int i, bad = 0;
+    u64 where = 0;
     lock();
     u64 first = at ? (at - fake_foreign_at()) / PG : all->next;
     for (i = 0; i < MOST; i++) if (all->lent[i].used && first < all->lent[i].page + all->lent[i].n && all->lent[i].page < first + size / PG) bad = 1;
     for (i = 0; i < MOST && all->lent[i].used; i++) {}
     if (i == MOST) bad = -1;
+    for (int k = 0; k < MOST; k++) if (all->lent[k].used && where < all->lent[k].at + all->lent[k].n && all->lent[k].at < where + size / PG) where = all->lent[k].at + all->lent[k].n, k = -1;
+    if (where + size / PG > PAGES) printf("FAIL fakevfio: too little room for what is lent\n"), bad = -1;
     if (!bad) {
         struct lent *l = &all->lent[i];
         if (!at) all->next += (u32)(size / PG) + 1;
-        l->pid = getpid(), l->fd = f, l->page = first, l->n = size / PG, l->serial++, __sync_synchronize(), l->used = 1;
+        l->pid = getpid(), l->page = first, l->n = size / PG, l->at = where, memcpy(pages + where * PG, p, size), __sync_synchronize(), l->used = 1;
     }
     unlock();
-    if (bad) return close(f), bad;
-    if (mmap(p, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, f, 0) != p) perror("fakevfio"), exit(2);
+    if (bad) return bad;
+    if (mmap(p, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, pages_file, (off_t)(where * PG)) != p) perror("fakevfio"), exit(2);
     return i << 2;
 }
 static void take(void *p, u64 size, u64 first)
@@ -88,7 +80,7 @@ static void take(void *p, u64 size, u64 first)
             char *t = malloc(size);
             memcpy(t, p, size);
             if (mmap(p, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != p) perror("fakevfio"), exit(2);
-            memcpy(p, t, size), free(t), close(l->fd);
+            memcpy(p, t, size), free(t);
         }
         l->used = 0;
         return;
@@ -111,10 +103,10 @@ int gsp_vfio_where(void *p, u64 size, u64 *to, char *why)
 void gsp_vfio_nowhere(void *p, u64 size)
 {
     for (int i = 0; i < MOST; i++) if (all->lent[i].used && all->lent[i].pid == getpid() && all->lent[i].n == size / PG) {
-        char *q = mmap(0, PG, PROT_READ | PROT_WRITE, MAP_SHARED, all->lent[i].fd, 0), was = *q; /* (is it that one?) */
+        char *q = pages + all->lent[i].at * PG, was = *q; /* (is it that one?) */
         *q = (char)~was;
         int is = *(volatile char *)p == (char)~was;
-        *q = was, munmap(q, PG);
+        *q = was;
         if (is) { take(p, size, all->lent[i].page); return; }
     }
     printf("FAIL %p is not lent\n", p), fakevfio_bad++;
